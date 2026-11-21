@@ -1,4 +1,5 @@
-"""Tests for pr_score.py: the card is never cropped, and the pull request carries the three sections.
+"""Tests for pr_score.py: the card is never cropped, and the pull request carries the three sections
+with the benchmark table in Performance.
 
     python3 -m unittest discover -s tests
 """
@@ -13,10 +14,22 @@ SCRIPT = HERE.parent / "pr_score.py"
 sys.path.insert(0, str(HERE.parent))
 import pr_score  # noqa: E402
 
+TABLE = """| Benchmark | Before | After | Delta | n |
+|---|---|---|---|---|
+| generator, ms | 40 | 41 | +2.5% | 20 |"""
+
 
 def run(*args, cwd=None):
     return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
                           cwd=cwd or tempfile.mkdtemp())
+
+
+def body(performance=None):
+    return (
+        "## Performance\n\n" + (TABLE if performance is None else performance) + "\n\n"
+        "## Merge Danger\nlow\n\n"
+        "## Blast Radius\nmodule\n"
+    )
 
 
 class NoteFits(unittest.TestCase):
@@ -37,11 +50,9 @@ class NoteFits(unittest.TestCase):
 
     def test_validate_uses_the_pixels_not_a_character_count(self):
         # wide capitals run out of room before the same number of narrow letters would
-        narrow = "n" * 50
-        wide = "W" * 60
         with self.assertRaises(ValueError):
-            pr_score.validate_notes({"perf": wide, "merge": "ok", "blast": "ok"}, pr_score.REQUIRED_SECTIONS)
-        pr_score.validate_notes({"perf": narrow, "merge": "ok", "blast": "ok"}, pr_score.REQUIRED_SECTIONS)
+            pr_score.validate_notes({"perf": "W" * 60, "merge": "ok", "blast": "ok"}, pr_score.REQUIRED_SECTIONS)
+        pr_score.validate_notes({"perf": "n" * 50, "merge": "ok", "blast": "ok"}, pr_score.REQUIRED_SECTIONS)
 
     def test_the_built_in_notes_fit(self):
         for level in range(5):
@@ -50,39 +61,47 @@ class NoteFits(unittest.TestCase):
 
 
 class BodySections(unittest.TestCase):
-    def body(self, text):
-        d = tempfile.mkdtemp()
-        path = Path(d) / "body.md"
+    def write(self, text):
+        path = Path(tempfile.mkdtemp()) / "body.md"
         path.write_text(text)
         return path
 
     def test_the_three_sections_in_order_pass(self):
-        path = self.body("## Performance\nnone\n\n## Merge Danger\nlow\n\n## Blast Radius\nmodule\n")
-        pr_score.check_body(path)
+        pr_score.check_body(self.write(body()))
 
     def test_a_missing_section_is_an_error(self):
-        path = self.body("## Performance\nnone\n\n## Blast Radius\nmodule\n")
+        text = "## Performance\n\n" + TABLE + "\n\n## Blast Radius\nmodule\n"
         with self.assertRaises(ValueError) as e:
-            pr_score.check_body(path)
+            pr_score.check_body(self.write(text))
         self.assertIn("Merge Danger", str(e.exception))
 
     def test_the_wrong_name_is_an_error(self):
-        path = self.body("## Performance\nnone\n\n## Merge danger\nlow\n\n## Blast Radius\nmodule\n")
+        text = ("## Performance\n\n" + TABLE + "\n\n## Merge danger\nlow\n\n## Blast Radius\nmodule\n")
         with self.assertRaises(ValueError) as e:
-            pr_score.check_body(path)
+            pr_score.check_body(self.write(text))
         self.assertIn("Merge Danger", str(e.exception))
 
     def test_the_wrong_order_is_an_error(self):
-        path = self.body("## Blast Radius\nmodule\n\n## Performance\nnone\n\n## Merge Danger\nlow\n")
+        text = ("## Blast Radius\nmodule\n\n## Performance\n\n" + TABLE + "\n\n## Merge Danger\nlow\n")
         with self.assertRaises(ValueError) as e:
-            pr_score.check_body(path)
+            pr_score.check_body(self.write(text))
         self.assertIn("order", str(e.exception))
 
     def test_an_empty_section_is_an_error(self):
-        path = self.body("## Performance\n\n## Merge Danger\nlow\n\n## Blast Radius\nmodule\n")
+        text = "## Performance\n\n## Merge Danger\nlow\n\n## Blast Radius\nmodule\n"
         with self.assertRaises(ValueError) as e:
-            pr_score.check_body(path)
+            pr_score.check_body(self.write(text))
         self.assertIn("empty", str(e.exception))
+
+    def test_performance_without_a_benchmark_table_is_an_error(self):
+        with self.assertRaises(ValueError) as e:
+            pr_score.check_body(self.write(body("No benchmark was run.")))
+        self.assertIn("benchmark table", str(e.exception))
+
+    def test_a_table_without_a_data_row_is_an_error(self):
+        table = "| Benchmark | Before | After |\n|---|---|---|"
+        with self.assertRaises(ValueError):
+            pr_score.check_body(self.write(body(table)))
 
 
 if __name__ == "__main__":

@@ -535,8 +535,25 @@ def parse_args(argv):
     return args
 
 
+def has_table(body: str) -> bool:
+    """A Markdown table: a header row, a separator of dashes, and at least one data row."""
+    lines = [l.strip() for l in body.splitlines()]
+    for i in range(len(lines) - 1):
+        if not lines[i].startswith("|") or "-" not in lines[i + 1]:
+            continue
+        if not re.match(r"^\|?[ :|-]+\|", lines[i + 1]):
+            continue
+        for row in lines[i + 2:]:
+            if not row.startswith("|"):
+                break
+            if row.strip("| \t"):
+                return True
+    return False
+
+
 def check_body(path) -> None:
-    """The pull request body must carry the three required sections, named exactly, in order, each with content."""
+    """The pull request body must carry the three required sections, named exactly, in order, each with
+    content; the Performance section must carry the benchmark table."""
     text = Path(path).read_text(encoding="utf-8")
     spots = []
     for name in REQUIRED_SECTIONS.values():
@@ -548,6 +565,11 @@ def check_body(path) -> None:
         body = text[m.end(): m.end() + (nxt.start() if nxt else len(text))]
         if not body.strip():
             raise ValueError("section %r is empty; it must say what it proves" % name)
+        if name == REQUIRED_SECTIONS["perf"] and not has_table(body):
+            raise ValueError(
+                "## Performance needs the benchmark table: a header row, a separator and at least one "
+                "measured row (| Benchmark | Before | After | Delta | n |). If no benchmark was run, run one."
+            )
         spots.append((name, m.start()))
     missing = [name for name, at in spots if at is None]
     if missing:

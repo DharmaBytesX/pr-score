@@ -87,9 +87,23 @@ in this order, each with the evidence a reviewer would check:
 
 | Factor | Section heading | What it says |
 |--------|-----------------|--------------|
-| perf | `## Performance` | the number or the mechanism that shows the impact |
+| perf | `## Performance` | **a benchmark table**: measured figures, before and after, with the delta in percent |
 | merge | `## Merge Danger` | how the change is undone, and what that costs |
 | blast | `## Blast Radius` | who and what breaks if it is wrong |
+
+Every Performance section carries a benchmark table — never prose alone:
+
+```md
+| Benchmark | Before | After | Delta | n |
+|---|---|---|---|---|
+| p95 GET /search, ms | 41.2 | 36.4 | -11.7% | 5000 |
+| wire bytes per change, B | 0 | 14 | — | 125/s |
+```
+
+Synthetic and straight to the point: one row per measured path, the unit in the benchmark
+name, the delta signed and in percent, and `n` (runs, requests or samples). **If no
+benchmark was run for the change, run one before writing the card.** `--body` refuses a
+body whose Performance section has no table, or a table with no measured row.
 
 The card's pointer is that heading by default (`See Performance`). `--section` and
 `--<factor>-section` override it only when the pull request really uses another
@@ -157,7 +171,9 @@ The body that carries the card also carries the three sections, in this shape:
 ````md
 ## Performance
 
-p95 +12.4% on GET /search (n=3 runs); inside the 15% budget.
+| Benchmark | Before | After | Delta | n |
+|---|---|---|---|---|
+| p95 GET /search, ms | 41.2 | 36.4 | -11.7% | 5000 |
 
 ## Merge Danger
 

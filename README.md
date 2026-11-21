@@ -26,7 +26,9 @@ a link instead of a card, the image did not load.
 A note is one short sentence (about 55 characters) that fits the card whole. The card
 never crops: a note that would not fit is an error that names the pixels and the
 characters that fit. `--body body.md` checks the pull request's three sections
-(`## Performance`, `## Merge Danger`, `## Blast Radius`, in that order, each filled).
+(`## Performance`, `## Merge Danger`, `## Blast Radius`, in that order, each filled), and
+requires `## Performance` to carry a benchmark table with at least one measured row —
+| Benchmark | Before | After | Delta | n |. If no benchmark was run, run one.
 The card's pointers are those headings (`See Merge Danger`).
 
 ## Tests
