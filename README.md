@@ -74,6 +74,9 @@ Same input always produces byte-identical output — safe to regenerate in CI.
 ![PR score](https://raw.githubusercontent.com/acme/api/main/.github/badges/pr-1284.svg)
 ```
 
+SVG stays sharp at any size but is drawn with the viewer's fonts (GitHub does not
+load Inter). Commit the PNG when an exact match matters.
+
 ## Scoring for agents
 
 `skill/SKILL.md` is the rubric: how to pick each level, what evidence is required,

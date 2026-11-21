@@ -116,7 +116,8 @@ python3 "$PR_SCORE" 2 3 1 \
 ## 5. Put it in the PR description
 
 Commit the SVG (sharp and small) and reference its raw URL with a cache-busting
-suffix; append the block to the existing body instead of replacing it.
+suffix; append the block to the existing body instead of replacing it. If the exact
+typography matters (GitHub will not load Inter for an SVG), commit the PNG instead.
 
 ````md
 ![PR score](https://raw.githubusercontent.com/acme/api/main/.github/badges/pr-1284.svg?v=abc1234)
