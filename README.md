@@ -1,0 +1,80 @@
+# pr-score
+
+A deterministic "nutri-score" card for a pull request: three risk factors, one
+A–E grade, one PNG you can drop in a PR description.
+
+![example](example.png)
+
+## Usage
+
+```sh
+./pr_score.py 2 3 1 --section 4.2 --title "acme/api#1284" -o badge
+# badge.svg + badge.png (1600x488 at 2x)
+```
+
+Python 3, standard library only. `rsvg-convert` is optional and only needed for PNG.
+
+## The three factors
+
+| Value | Performance | Merge danger | Blast radius |
+|------:|-------------|--------------|--------------|
+| 0 | no impact | two-way door | contained |
+| 1 | small | reversible | local |
+| 2 | moderate | guarded | module-wide |
+| 3 | large | risky | consumers |
+| 4 | severe | one-way door | system-wide |
+
+Each factor gets a synthetic one-liner plus a pointer into the PR:
+
+```
+Measurable regression on a warm path. See Section 4.2
+```
+
+`--perf-note` / `--merge-note` / `--blast-note` replace the sentence, and
+`--section` or `--perf-section` / `--merge-section` / `--blast-section` set the
+reference. Long text is ellipsised; the `See Section` pointer is always kept.
+
+## Grade
+
+`score = 0.30·perf + 0.35·merge + 0.35·blast`, drawn as a letter only:
+
+| Score | Grade |
+|-------|-------|
+| 0.00 – 0.75 | A |
+| 0.75 – 1.50 | B |
+| 1.50 – 2.25 | C |
+| 2.25 – 3.00 | D |
+| 3.00 – 4.00 | E |
+
+## Options
+
+| Flag | Meaning |
+|------|---------|
+| `-o, --out PATH` | output path without extension |
+| `--section X` | PR section for all factors |
+| `--{perf,merge,blast}-section X` | per-factor section |
+| `--{perf,merge,blast}-note TEXT` | per-factor one-liner |
+| `--title TEXT` | top-right label, e.g. `acme/api#123` |
+| `--theme light\|dark` | card theme |
+| `--json` | machine-readable result on stdout |
+| `--check` | validate only, write nothing |
+| `--strict` | exit 1 on grade D or E |
+| `--width N` | PNG pixel ratio (default 2) |
+| `--no-png` / `--png` | skip PNG / require PNG |
+
+Same input always produces byte-identical output — safe to regenerate in CI.
+
+## In a PR description
+
+```sh
+./pr_score.py 2 3 1 --section 4.2 --title "$REPO#$PR" -o .github/badges/pr-$PR
+```
+
+```md
+![PR score](https://raw.githubusercontent.com/acme/api/main/.github/badges/pr-1284.svg)
+```
+
+## Scoring for agents
+
+`skill/SKILL.md` is the rubric: how to pick each level, what evidence is required,
+and how to write the one-liners.

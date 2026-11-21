@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""pr_score.py - render a deterministic "PR score" card (nutri-score style).
+
+Single file, standard library only. 800x244 card, light or dark, SVG + PNG.
+
+    ./pr_score.py --perf 2 --merge 3 --blast 1 --section 4.2 -o badge
+    ./pr_score.py 2 3 1 --perf-section 4.2 --merge-section 5 --json
+
+Same input -> byte-identical output: no timestamps, no random ids, no network.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+VERSION = "2.0.0"
+SCHEMA = 3
+MAX_LEVEL = 4
+
+# ------------------------------------------------------------------- palette
+
+# 0 = best (green) .. 4 = worst (red); also the A-E letter colours
+RAMP = ("#1a7f37", "#3f7f1d", "#9a6700", "#bc4c00", "#cf222e")
+
+THEMES = {
+    "light": {
+        "bg": "#ffffff",
+        "line": "#e2e0ea",
+        "ink": "#231556",
+        "muted": "#5a5475",
+        "empty": "#eeedf3",
+        "alpha": "1f",          # inactive scale cell tint
+        "scale_fg": "ramp",     # inactive scale cell letter colour
+    },
+    "dark": {
+        "bg": "#0d1117",
+        "line": "#30363d",
+        "ink": "#e6edf3",
+        "muted": "#9198a1",
+        "empty": "#262c36",
+        "alpha": "40",
+        "scale_fg": "muted",
+    },
+}
+
+# ------------------------------------------------------------------- content
+
+FACTORS = {
+    "perf": {
+        "label": "Performance",
+        "levels": ["No impact", "Small", "Moderate", "Large", "Severe"],
+    },
+    "merge": {
+        "label": "Merge danger",
+        "levels": ["Two-way door", "Reversible", "Guarded", "Risky", "One-way door"],
+    },
+    "blast": {
+        "label": "Blast radius",
+        "levels": ["Contained", "Local", "Module-wide", "Consumers", "System-wide"],
+    },
+}
+FACTOR_ORDER = ("perf", "merge", "blast")
+
+# risk weight of each factor in the total (must sum to 1.0)
+WEIGHTS = {"perf": 0.30, "merge": 0.35, "blast": 0.35}
+
+# synthetic one-liner shown under each meter, per level (overridable by flag)
+NOTES = {
+    "perf": [
+        "No hot path touched; no measurable regression.",
+        "Minor cost in cold or low-traffic code.",
+        "Measurable regression on a warm path.",
+        "Large regression on a hot path; needs a budget.",
+        "Severe regression on a critical path.",
+    ],
+    "merge": [
+        "Additive and flag-off; revert in one commit.",
+        "Reversible with a small follow-up.",
+        "Rollback needs coordination.",
+        "Rollback requires data or deploy work.",
+        "Breaking change, destructive migration, or API removal.",
+    ],
+    "blast": [
+        "Isolated to a leaf module; no shared surface.",
+        "One module and its direct tests.",
+        "Shared module used across the codebase.",
+        "Consumer-facing behaviour or contract.",
+        "Core runtime, layout, or every consumer.",
+    ],
+}
+
+# total score (0.00 - 4.00) -> grade index (A..E)
+GRADE_LIMITS = (0.75, 1.50, 2.25, 3.00)
+
+# ------------------------------------------------- Inter advance widths (em) --
+# Widths of Inter Regular from hmtx, used only to emulate CSS text-overflow:
+# ellipsis. Unknown characters fall back to 0.62em.
+EM_WIDTH = {
+    " ": 0.2812, "!": 0.2876, '"': 0.4658, "#": 0.6333, "$": 0.6416, "%": 0.9819,
+    "&": 0.644, "'": 0.2998, "(": 0.3647, ")": 0.3647, "*": 0.501, "+": 0.6616,
+    ",": 0.2881, "-": 0.46, ".": 0.2881, "/": 0.3604, "0": 0.6309, "1": 0.4067,
+    "2": 0.6099, "3": 0.6177, "4": 0.646, "5": 0.5933, "6": 0.6201, "7": 0.5659,
+    "8": 0.6187, "9": 0.6201, ":": 0.2881, ";": 0.3018, "<": 0.6616, "=": 0.6616,
+    ">": 0.6616, "?": 0.5112, "@": 0.9658, "A": 0.6899, "B": 0.6543, "C": 0.7305,
+    "D": 0.7217, "E": 0.6011, "F": 0.5903, "G": 0.7461, "H": 0.7432, "I": 0.2686,
+    "J": 0.5708, "K": 0.6719, "L": 0.5654, "M": 0.9033, "N": 0.7534, "O": 0.7646,
+    "P": 0.6387, "Q": 0.7646, "R": 0.6436, "S": 0.6416, "T": 0.6455, "U": 0.7441,
+    "V": 0.6899, "W": 0.9854, "X": 0.6821, "Y": 0.6787, "Z": 0.6289, "[": 0.3647,
+    "\\": 0.3604, "]": 0.3647, "^": 0.4712, "_": 0.4561, "`": 0.3228, "a": 0.5615,
+    "b": 0.6123, "c": 0.5713, "d": 0.6123, "e": 0.583, "f": 0.3701, "g": 0.6133,
+    "h": 0.5913, "i": 0.2422, "j": 0.2422, "k": 0.5488, "l": 0.2422, "m": 0.876,
+    "n": 0.5908, "o": 0.5996, "p": 0.6123, "q": 0.6123, "r": 0.3765, "s": 0.5278,
+    "t": 0.3271, "u": 0.5913, "v": 0.562, "w": 0.8184, "x": 0.5459, "y": 0.562,
+    "z": 0.5522, "{": 0.4263, "|": 0.3325, "}": 0.4263, "~": 0.6616, "\u2026": 0.8643,
+    "\u2014": 1.0, "\u2013": 0.5, "\u2019": 0.2607, "\u2018": 0.2607, "\u201c": 0.4404,
+    "\u201d": 0.4404, "\u00b7": 0.2881, "\u2022": 0.5625, "\u00b1": 0.6616,
+    "\u00d7": 0.6616, "\u00f7": 0.6616, "\u00e9": 0.583, "\u00e8": 0.583,
+    "\u00e0": 0.5615, "\u00e7": 0.5713, "\u00f4": 0.5996, "\u00fb": 0.5913,
+    "\u20ac": 0.6665, "\u00a7": 0.5684,
+}
+
+FONT_SANS = "Inter, 'Helvetica Neue', Arial, sans-serif"
+FONT_MONO = "'IBM Plex Mono', ui-monospace, monospace"
+
+# ------------------------------------------------------------------ geometry
+W, H = 800, 244
+BORDER, PAD = 1, 24
+
+
+def geometry() -> dict:
+    """All layout numbers, derived the same way the CSS box model does."""
+    x0 = BORDER + PAD                       # 25
+    y0 = BORDER + PAD                       # 25
+    header_h = 16
+    gap = 20
+    body_y = y0 + header_h + gap            # 61
+    body_h = H - BORDER - PAD - body_y      # 158
+    left_w = 136
+    col_gap = 28
+    right_x = x0 + left_w + col_gap         # 189
+    right_w = W - BORDER - PAD - right_x    # 586
+
+    dims_h = 3 * 44
+    dim_gap = (body_h - dims_h) / 2         # 13
+
+    return {
+        "card_w": W,
+        "card_h": H,
+        "radius": 12,
+        "x0": x0,
+        "y0": y0,
+        "header_h": header_h,
+        "body_y": body_y,
+        "body_h": body_h,
+        "left_w": left_w,
+        "right_x": right_x,
+        "right_w": right_w,
+        "tile_h": 104,
+        "tile_r": 12,
+        "scale_y": body_y + 104 + 8,        # 173
+        "scale_h": 20,
+        "scale_gap": 3,
+        "scale_cell_w": (left_w - 4 * 3) / 5,
+        "risk_labels_y": body_y + 104 + 8 + 20 + 8,   # 201
+        "dim_y": [body_y + i * (44 + dim_gap) for i in range(3)],
+        "dim_h": 44,
+        "row_h": 20,
+        "label_w": 124,
+        "meter_x": right_x + 124 + 16,      # 329
+        "meter_w": 152,
+        "seg_w": 28,
+        "seg_h": 10,
+        "seg_gap": 3,
+        "name_x": right_x + 124 + 16 + 152 + 16,   # 497
+        "caption_gap": 6,
+        "edge": W - BORDER - PAD,           # 775
+    }
+
+
+GEO = geometry()
+
+# ---------------------------------------------------------------- text utils
+
+
+def clean(text) -> str:
+    """Normalise text: NFC, whitespace to spaces, drop control chars."""
+    s = unicodedata.normalize("NFC", "" if text is None else str(text))
+    buf = []
+    for ch in s:
+        if ch in "\t\n\r\v\f":
+            buf.append(" ")
+        elif unicodedata.category(ch)[0] == "C":
+            continue
+        else:
+            buf.append(ch)
+    return " ".join("".join(buf).split())
+
+
+def esc(text) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+def text_w(text: str, size: float, tracking: float = 0.0) -> float:
+    return sum(EM_WIDTH.get(ch, 0.62) for ch in text) * size + tracking * len(text)
+
+
+def fit(text: str, max_w: float, size: float, tracking: float = 0.0) -> str:
+    """Truncate like CSS `text-overflow: ellipsis`."""
+    if max_w <= 0:
+        return ""
+    if text_w(text, size, tracking) <= max_w:
+        return text
+    if text_w("\u2026", size) > max_w:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if text_w(text[:mid].rstrip() + "\u2026", size, tracking) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "\u2026"
+
+
+# ------------------------------------------------------------------ scoring
+
+
+def clamp_level(value) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("level must be an integer between 0 and %d" % MAX_LEVEL)
+    if not 0 <= n <= MAX_LEVEL:
+        raise ValueError("level must be between 0 and %d (got %r)" % (MAX_LEVEL, value))
+    return n
+
+
+def total_score(levels: dict) -> float:
+    return round(sum(levels[k] * WEIGHTS[k] for k in FACTOR_ORDER), 2)
+
+
+def grade_for(score: float):
+    """Return (letter, index) for a 0..4 score."""
+    idx = 0
+    while idx < len(GRADE_LIMITS) and score >= GRADE_LIMITS[idx]:
+        idx += 1
+    return "ABCDE"[idx], idx
+
+
+def build_caption(note: str, section) -> str:
+    base = clean(note)
+    ref = clean(section)
+    if not ref:
+        return base
+    if base and not base.endswith((".", "\u2026", "!", "?")):
+        base += "."
+    return base + " See Section " + ref
+
+
+# ------------------------------------------------------------------ render
+
+
+def render_svg(
+    levels: dict,
+    notes: dict,
+    sections: dict,
+    pr: str = "",
+    theme: str = "light",
+) -> str:
+    t = THEMES[theme]
+    g = GEO
+    pr = clean(pr)
+    score = total_score(levels)
+    letter, gi = grade_for(score)
+
+    out = []
+    add = out.append
+
+    desc = "PR score %s on an A to E scale. " % letter + " ".join(
+        "%s: %s. %s" % (FACTORS[k]["label"], FACTORS[k]["levels"][levels[k]], build_caption(notes[k], sections.get(k)))
+        for k in FACTOR_ORDER
+    )
+
+    add(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
+        'viewBox="0 0 %d %d" role="img" aria-label="%s">' % (W, H, W, H, esc(desc))
+    )
+    add("<title>PR score: %s</title>" % letter)
+    add("<desc>%s</desc>" % esc(desc))
+    add(
+        '<rect x="0.5" y="0.5" width="%d" height="%d" rx="%d" fill="%s" stroke="%s"/>'
+        % (W - 1, H - 1, g["radius"], t["bg"], t["line"])
+    )
+
+    # ---- header
+    label = "PR REVIEW SCORE"
+    ls = 1.32
+    add(
+        '<text x="%s" y="%.2f" font-family="%s" font-size="11" font-weight="600" '
+        'letter-spacing="%.2f" fill="%s">%s</text>'
+        % (g["x0"], g["y0"] + 8 + 11 * 0.3635, FONT_SANS, ls, t["muted"], esc(label))
+    )
+    if pr:
+        pr_max = g["edge"] - (g["x0"] + text_w(label, 11, ls) + 16)
+        pr_text = fit(pr, pr_max, 12)
+        add(
+            '<text x="%s" y="%.2f" text-anchor="end" font-family="%s" font-size="12" '
+            'fill="%s">%s</text>'
+            % (g["edge"], g["y0"] + 8 + 12 * 0.3635, FONT_MONO, t["muted"], esc(pr_text))
+        )
+
+    # ---- grade tile
+    ty = g["body_y"]
+    add(
+        '<rect x="%s" y="%s" width="%d" height="%d" rx="%d" fill="%s"/>'
+        % (g["x0"], ty, g["left_w"], g["tile_h"], g["tile_r"], RAMP[gi])
+    )
+    add(
+        '<text x="%.1f" y="%.2f" text-anchor="middle" font-family="%s" '
+        'font-size="64" font-weight="700" fill="#ffffff">%s</text>'
+        % (g["x0"] + g["left_w"] / 2, ty + g["tile_h"] / 2 + 64 * 0.356, FONT_SANS, letter)
+    )
+
+    # ---- A-E scale
+    cell_w = g["scale_cell_w"]
+    for i, ltr in enumerate("ABCDE"):
+        x = g["x0"] + i * (cell_w + g["scale_gap"])
+        active = i == gi
+        fill = RAMP[i] if active else RAMP[i] + t["alpha"]
+        fg = "#ffffff" if active else (RAMP[i] if t["scale_fg"] == "ramp" else t["muted"])
+        add(
+            '<rect x="%.2f" y="%s" width="%.2f" height="%d" rx="4" fill="%s"/>'
+            % (x, g["scale_y"], cell_w, g["scale_h"], fill)
+        )
+        add(
+            '<text x="%.2f" y="%.2f" text-anchor="middle" font-family="%s" '
+            'font-size="11" font-weight="700" fill="%s">%s</text>'
+            % (x + cell_w / 2, g["scale_y"] + 10 + 11 * 0.3635, FONT_SANS, fg, ltr)
+        )
+    risk_y = g["risk_labels_y"] + (14 + 10 * 0.3635) / 2
+    add(
+        '<text x="%s" y="%.2f" font-family="%s" font-size="10" fill="%s">Lower risk</text>'
+        % (g["x0"], risk_y, FONT_SANS, t["muted"])
+    )
+    add(
+        '<text x="%s" y="%.2f" text-anchor="end" font-family="%s" font-size="10" '
+        'fill="%s">Higher risk</text>'
+        % (g["x0"] + g["left_w"], risk_y, FONT_SANS, t["muted"])
+    )
+
+    # ---- factor rows
+    for k, dy in zip(FACTOR_ORDER, g["dim_y"]):
+        spec = FACTORS[k]
+        lv = levels[k]
+        col = RAMP[lv]
+        base = dy + 10 + 15 * 0.3635
+        add(
+            '<text x="%s" y="%.2f" font-family="%s" font-size="15" font-weight="600" '
+            'fill="%s">%s</text>'
+            % (g["right_x"], base, FONT_SANS, t["ink"], esc(spec["label"]))
+        )
+        for i in range(5):
+            x = g["meter_x"] + i * (g["seg_w"] + g["seg_gap"])
+            add(
+                '<rect x="%s" y="%.1f" width="%d" height="%d" rx="2" fill="%s"/>'
+                % (x, dy + 5, g["seg_w"], g["seg_h"], col if i <= lv else t["empty"])
+            )
+        add(
+            '<text x="%s" y="%.2f" font-family="%s" font-size="15" font-weight="600" '
+            'fill="%s">%s</text>'
+            % (g["name_x"], base, FONT_SANS, t["ink"], esc(spec["levels"][lv]))
+        )
+
+        cap_y = dy + 24 + 10 + 14 * 0.328
+        section = clean(sections.get(k))
+        note = clean(notes[k])
+        ref = "See Section " + section if section else ""
+        avail = g["right_w"] - (g["caption_gap"] + text_w(ref, 14) if ref else 0)
+        note = fit(note, avail, 14)
+        add(
+            '<text x="%s" y="%.2f" font-family="%s" font-size="14" fill="%s">%s</text>'
+            % (g["right_x"], cap_y, FONT_SANS, t["muted"], esc(note))
+        )
+        if ref:
+            add(
+                '<text x="%.2f" y="%.2f" font-family="%s" font-size="14" '
+                'font-weight="500" fill="%s">%s</text>'
+                % (g["right_x"] + text_w(note, 14) + g["caption_gap"], cap_y,
+                   FONT_SANS, t["ink"], esc(ref))
+            )
+
+    add("</svg>")
+    return "\n".join(out) + "\n"
+
+
+# --------------------------------------------------------------------- CLI
+
+
+def _positive_int(value):
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer")
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="pr_score.py",
+        description="Render a deterministic PR score card (SVG + PNG).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "levels: 0 = lowest risk, 4 = highest risk\n"
+            "  perf   performance impact   0 none .. 4 severe\n"
+            "  merge  merge danger         0 two-way door .. 4 one-way door\n"
+            "  blast  blast radius         0 contained .. 4 system-wide\n\n"
+            "examples:\n"
+            "  pr_score.py 2 3 1 --section 4.2 -o out/pr-123\n"
+            "  pr_score.py --perf 0 --merge 0 --blast 1 --json\n"
+        ),
+    )
+    ap.add_argument("positional", nargs="*", type=int, metavar="LEVEL",
+                    help="perf merge blast (shorthand)")
+    for k in FACTOR_ORDER:
+        ap.add_argument("--" + k, type=int, metavar="N", help="%s level 0-4" % k)
+        ap.add_argument("--%s-section" % k, metavar="REF",
+                        help="PR section for the %s one-liner" % k)
+        ap.add_argument("--%s-note" % k, metavar="TEXT",
+                        help="override the %s one-liner" % k)
+    ap.add_argument("--section", metavar="REF", help="PR section for every factor")
+    ap.add_argument("--title", metavar="TEXT", help="top-right label, e.g. acme/api#123")
+    ap.add_argument("-o", "--out", metavar="PATH", default="pr-score",
+                    help="output path without extension (default: pr-score)")
+    ap.add_argument("--theme", choices=sorted(THEMES), default="light",
+                    help="card theme (default: light)")
+    ap.add_argument("--width", type=_positive_int, default=2, metavar="N",
+                    help="PNG pixel ratio (default: 2)")
+    ap.add_argument("--png", action="store_true",
+                    help="fail if no PNG renderer is available")
+    ap.add_argument("--no-png", action="store_true", help="only write the SVG")
+    ap.add_argument("--json", action="store_true", help="print the result as JSON")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 1 when the grade is D or E")
+    ap.add_argument("--quiet", action="store_true", help="suppress warnings")
+    ap.add_argument("--check", action="store_true",
+                    help="validate the inputs and exit without writing files")
+    ap.add_argument("--version", action="version", version="pr_score.py " + VERSION)
+    return ap
+
+
+def parse_args(argv):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+
+    for i, k in enumerate(FACTOR_ORDER):
+        if i < len(args.positional) and getattr(args, k) is None:
+            setattr(args, k, args.positional[i])
+        if getattr(args, k) is None:
+            ap.error("missing --%s (or positional #%d)" % (k, i + 1))
+        try:
+            setattr(args, k, clamp_level(getattr(args, k)))
+        except ValueError as exc:
+            ap.error(str(exc))
+    if len(args.positional) > len(FACTOR_ORDER):
+        ap.error("too many positional levels (expected %d)" % len(FACTOR_ORDER))
+    if not str(args.out).strip():
+        ap.error("--out must not be empty")
+    return args
+
+
+def fonts_available() -> bool:
+    fc = shutil.which("fc-match")
+    if not fc:
+        return True
+    try:
+        res = subprocess.run([fc, "-f", "%{family}", "Inter"], capture_output=True,
+                             text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "Inter" in res.stdout
+
+
+def main(argv=None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    levels = {k: getattr(args, k) for k in FACTOR_ORDER}
+    notes = {k: getattr(args, "%s_note" % k) or NOTES[k][levels[k]] for k in FACTOR_ORDER}
+    sections = {k: getattr(args, "%s_section" % k) or args.section for k in FACTOR_ORDER}
+    pr = clean(args.title)
+
+    score = total_score(levels)
+    letter, _ = grade_for(score)
+
+    if args.check:
+        print("%s  %.2f/4   %s" % (letter, score,
+                                   "  ".join("%s=%d" % (k, levels[k]) for k in FACTOR_ORDER)))
+        return 1 if (args.strict and letter in "DE") else 0
+
+    svg = render_svg(levels, notes, sections, pr, args.theme)
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    svg_path = out.with_suffix(".svg")
+    svg_path.write_text(svg, encoding="utf-8")
+    written = [str(svg_path)]
+
+    if not args.no_png:
+        rsvg = shutil.which("rsvg-convert")
+        if rsvg:
+            png_path = out.with_suffix(".png")
+            try:
+                subprocess.run(
+                    [rsvg, "-z", str(args.width), "-o", str(png_path), str(svg_path)],
+                    check=True, capture_output=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or b"").decode("utf-8", "replace").strip()
+                print("error: rsvg-convert failed%s" % (": " + detail if detail else ""),
+                      file=sys.stderr)
+                return 1
+            written.append(str(png_path))
+            if not args.quiet and not fonts_available():
+                print("warning: Inter is not installed - the PNG will use a fallback font.\n"
+                      "         install Inter (fonts.google.com/specimen/Inter) for an "
+                      "exact match.", file=sys.stderr)
+        elif args.png:
+            print("error: --png requested but rsvg-convert is not installed", file=sys.stderr)
+            return 1
+        elif not args.quiet:
+            print("warning: rsvg-convert not found - only the SVG was written",
+                  file=sys.stderr)
+
+    caption = {k: build_caption(notes[k], sections[k]) for k in FACTOR_ORDER}
+    result = {
+        "version": VERSION,
+        "grade": letter,
+        "score": score,
+        "max_score": 4,
+        "weights": dict(WEIGHTS),
+        "factors": {
+            k: {
+                "name": FACTORS[k]["label"],
+                "level": levels[k],
+                "label": FACTORS[k]["levels"][levels[k]],
+                "section": clean(sections[k]) or None,
+                "note": caption[k],
+            }
+            for k in FACTOR_ORDER
+        },
+        "title": pr or None,
+        "theme": args.theme,
+        "files": written,
+    }
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print("%s  %.2f/4   %s" % (letter, score,
+                                   "  ".join("%s=%d" % (k, levels[k]) for k in FACTOR_ORDER)))
+        print("wrote " + ", ".join(written))
+
+    if args.strict and letter in "DE":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
