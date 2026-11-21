@@ -115,19 +115,36 @@ python3 "$PR_SCORE" 2 3 1 \
 
 ## 5. Put it in the PR description
 
-Commit the SVG (sharp and small) and reference its raw URL with a cache-busting
-suffix; append the block to the existing body instead of replacing it. If the exact
-typography matters (GitHub will not load Inter for an SVG), commit the PNG instead.
+Commit the PNG **and** the SVG. Embed the **PNG**: GitHub draws an SVG with its own
+fonts, and `raw.githubusercontent.com` does not serve a private repository's files to
+a reader without a session, so a `raw.githubusercontent.com` URL in a private
+repository is a broken image (it shows as the underlined words "PR score"). Append
+the block to the existing body instead of replacing it.
+
+Public repository:
 
 ````md
-![PR score](https://raw.githubusercontent.com/acme/api/main/.github/badges/pr-1284.svg?v=abc1234)
+![PR score](https://raw.githubusercontent.com/acme/api/<commit>/.github/badges/pr-1284.png)
 ````
+
+Private repository — github.com is same-origin, so the reader's browser session
+authenticates it (raw.githubusercontent.com does not):
+
+````md
+![PR score](https://github.com/acme/api/raw/<commit>/.github/badges/pr-1284.png)
+````
+
+Use the commit, not the branch, so the picture stays after the branch is gone; add
+`?v=<sha>` when the card is regenerated on the same URL.
 
 ```sh
 gh pr view "$PR" --json body -q .body > body.md
 printf '\n\n![PR score](%s)\n' "$URL" >> body.md
 gh pr edit "$PR" --body-file body.md
 ```
+
+Then open the pull request: a rendered card is a picture; the words "PR score" as a
+link mean the image did not load.
 
 ## Rules
 

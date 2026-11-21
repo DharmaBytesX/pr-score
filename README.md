@@ -5,6 +5,17 @@ A–E grade, one PNG you can drop in a PR description.
 
 ![example](example.png)
 
+## In the PR body
+
+Commit both files and embed the **PNG** (GitHub draws an SVG with its own fonts):
+
+- public repository: `![PR score](https://raw.githubusercontent.com/<owner>/<repo>/<commit>/.github/badges/pr-<n>.png)`
+- private repository: `![PR score](https://github.com/<owner>/<repo>/raw/<commit>/.github/badges/pr-<n>.png)` —
+  the reader's browser session authenticates it; a `raw.githubusercontent.com` URL is a broken image there.
+
+Use the commit, so the picture survives the branch. If the words "PR score" appear as
+a link instead of a card, the image did not load.
+
 ## Usage
 
 ```sh
