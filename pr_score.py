@@ -13,14 +13,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "2.0.0"
-SCHEMA = 3
+VERSION = "2.1.0"
+SCHEMA = 4
 MAX_LEVEL = 4
 
 # ------------------------------------------------------------------- palette
@@ -235,6 +236,53 @@ def fit(text: str, max_w: float, size: float, tracking: float = 0.0) -> str:
     return text[:lo].rstrip() + "\u2026"
 
 
+# The pull request must carry these three sections, named exactly, in this order. Each factor's
+# one-liner points at its section instead of a numbered one, so the card and the body agree.
+REQUIRED_SECTIONS = {
+    "perf": "Performance",
+    "merge": "Merge Danger",
+    "blast": "Blast Radius",
+}
+
+
+def ref_text(section) -> str:
+    section = clean(section)
+    if not section:
+        return ""
+    return ("See " + section) if section in REQUIRED_SECTIONS.values() else ("See Section " + section)
+
+
+def longest_fit(text: str, max_w: float, size: float) -> int:
+    """How many characters of text fit in max_w at size (the card's widest fitting prefix)."""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if text_w(text[:mid], size) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def validate_notes(notes: dict, sections: dict) -> None:
+    """A one-liner must fit the card whole: the card never crops a sentence. Raises ValueError."""
+    problems = []
+    for k in FACTOR_ORDER:
+        ref = ref_text(sections.get(k))
+        avail = GEO["right_w"] - (GEO["caption_gap"] + text_w(ref, 14) if ref else 0)
+        note = clean(notes[k])
+        if text_w(note, 14) > avail:
+            fits = longest_fit(note, avail, 14)
+            problems.append(
+                "%s note needs %.0f px at 14 px; the card holds %.0f px (%d characters at most): %r"
+                % (k, text_w(note, 14), avail, fits, note)
+            )
+    if problems:
+        raise ValueError(
+            "the note does not fit the card; write one short sentence:\n  " + "\n  ".join(problems)
+        )
+
+
 # ------------------------------------------------------------------ scoring
 
 
@@ -262,12 +310,12 @@ def grade_for(score: float):
 
 def build_caption(note: str, section) -> str:
     base = clean(note)
-    ref = clean(section)
+    ref = ref_text(section)
     if not ref:
         return base
     if base and not base.endswith((".", "\u2026", "!", "?")):
         base += "."
-    return base + " See Section " + ref
+    return base + " " + ref
 
 
 # ------------------------------------------------------------------ render
@@ -385,9 +433,8 @@ def render_svg(
         )
 
         cap_y = dy + 24 + 10 + 14 * 0.328
-        section = clean(sections.get(k))
         note = clean(notes[k])
-        ref = "See Section " + section if section else ""
+        ref = ref_text(sections.get(k))
         avail = g["right_w"] - (g["caption_gap"] + text_w(ref, 14) if ref else 0)
         note = fit(note, avail, 14)
         add(
@@ -429,9 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
             "  perf   performance impact   0 none .. 4 severe\n"
             "  merge  merge danger         0 two-way door .. 4 one-way door\n"
             "  blast  blast radius         0 contained .. 4 system-wide\n\n"
+            "notes: one short sentence that fits the card whole; a longer one is an error\n"
+            "sections: the pull request must carry ## Performance, ## Merge Danger and\n"
+            "  ## Blast Radius, in this order; each factor points at its section\n\n"
             "examples:\n"
-            "  pr_score.py 2 3 1 --section 4.2 -o out/pr-123\n"
-            "  pr_score.py --perf 0 --merge 0 --blast 1 --json\n"
+            "  pr_score.py 2 3 1 -o out/pr-123\n"
+            "  pr_score.py 2 3 1 --body body.md --json\n"
         ),
     )
     ap.add_argument("positional", nargs="*", type=int, metavar="LEVEL",
@@ -442,7 +492,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="PR section for the %s one-liner" % k)
         ap.add_argument("--%s-note" % k, metavar="TEXT",
                         help="override the %s one-liner" % k)
-    ap.add_argument("--section", metavar="REF", help="PR section for every factor")
+    ap.add_argument("--section", metavar="REF", help="PR section for every factor (default: the required section names)")
+    ap.add_argument("--body", metavar="FILE",
+                    help="check a pull request body: ## Performance, ## Merge Danger and ## Blast Radius, in order, each filled")
     ap.add_argument("--title", metavar="TEXT", help="top-right label, e.g. acme/api#123")
     ap.add_argument("-o", "--out", metavar="PATH", default="pr-score",
                     help="output path without extension (default: pr-score)")
@@ -483,6 +535,34 @@ def parse_args(argv):
     return args
 
 
+def check_body(path) -> None:
+    """The pull request body must carry the three required sections, named exactly, in order, each with content."""
+    text = Path(path).read_text(encoding="utf-8")
+    spots = []
+    for name in REQUIRED_SECTIONS.values():
+        m = re.search(r"(?m)^##[ \t]+" + re.escape(name) + r"[ \t]*$", text)
+        if not m:
+            spots.append((name, None))
+            continue
+        nxt = re.search(r"(?m)^##[ \t]+\S", text[m.end():])
+        body = text[m.end(): m.end() + (nxt.start() if nxt else len(text))]
+        if not body.strip():
+            raise ValueError("section %r is empty; it must say what it proves" % name)
+        spots.append((name, m.start()))
+    missing = [name for name, at in spots if at is None]
+    if missing:
+        raise ValueError(
+            "the pull request body needs these sections, named exactly: %s (missing: %s)"
+            % (", ".join("## " + n for n in REQUIRED_SECTIONS.values()), ", ".join(missing))
+        )
+    at = [at for _, at in spots]
+    if at != sorted(at):
+        raise ValueError(
+            "the sections must come in this order: %s"
+            % ", ".join("## " + n for n in REQUIRED_SECTIONS.values())
+        )
+
+
 def fonts_available() -> bool:
     fc = shutil.which("fc-match")
     if not fc:
@@ -500,8 +580,16 @@ def main(argv=None) -> int:
 
     levels = {k: getattr(args, k) for k in FACTOR_ORDER}
     notes = {k: getattr(args, "%s_note" % k) or NOTES[k][levels[k]] for k in FACTOR_ORDER}
-    sections = {k: getattr(args, "%s_section" % k) or args.section for k in FACTOR_ORDER}
+    sections = {k: getattr(args, "%s_section" % k) or args.section or REQUIRED_SECTIONS[k] for k in FACTOR_ORDER}
     pr = clean(args.title)
+
+    try:
+        validate_notes(notes, sections)
+        if args.body:
+            check_body(args.body)
+    except (OSError, ValueError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
 
     score = total_score(levels)
     letter, _ = grade_for(score)
@@ -562,6 +650,7 @@ def main(argv=None) -> int:
             }
             for k in FACTOR_ORDER
         },
+        "sections": {k: clean(sections[k]) for k in FACTOR_ORDER},
         "title": pr or None,
         "theme": args.theme,
         "files": written,

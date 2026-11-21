@@ -19,8 +19,20 @@ a link instead of a card, the image did not load.
 ## Usage
 
 ```sh
-./pr_score.py 2 3 1 --section 4.2 --title "acme/api#1284" -o badge
+./pr_score.py 2 3 1 --body body.md --title "acme/api#1284" -o badge
 # badge.svg + badge.png (1600x488 at 2x)
+```
+
+A note is one short sentence (about 55 characters) that fits the card whole. The card
+never crops: a note that would not fit is an error that names the pixels and the
+characters that fit. `--body body.md` checks the pull request's three sections
+(`## Performance`, `## Merge Danger`, `## Blast Radius`, in that order, each filled).
+The card's pointers are those headings (`See Merge Danger`).
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
 ```
 
 Python 3, standard library only. `rsvg-convert` is optional and only needed for PNG.

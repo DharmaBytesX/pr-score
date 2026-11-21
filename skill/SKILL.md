@@ -56,10 +56,14 @@ asymmetric). For `perf`, take the lower one unless the evidence supports more.
 
 ## 2. Write the one-liners
 
-Under each meter sits one sentence, then `See Section X`. The sentence is the whole
-argument a reviewer will read — make it concrete.
+Under each meter sits one short sentence, then `See Performance`, `See Merge Danger` or
+`See Blast Radius`. The sentence is the whole argument a reviewer will read — make it
+concrete and make it fit.
 
-- One line, ≤ 96 characters, sentence case, ends with a period.
+- **One short sentence, about 55 characters.** The card draws it at 14 px and the
+  utility refuses a sentence that would be cropped: it exits 2 and names the pixels and
+  the number of characters that fit (wide capitals fit fewer). Never rely on cropping.
+- Sentence case, ends with a period.
 - Lead with the finding and the mechanism, not with "this PR".
 - Quantify when you can: `p95 +12.4% on GET /search (n=3)`.
 - No hedging ("may", "could", "potentially"), no adjectives you cannot defend.
@@ -76,19 +80,21 @@ Drops the v1 webhook payload field after a 30-day dual-write.
 
 Bad: `Could be slower.`, `Performance impact unclear.`, `Various changes.`
 
-## 3. Choose the section pointers
+## 3. The three mandatory sections
 
-Point at the part of the PR that proves the level the reviewer would want to check:
+Every pull request that carries a PR score has these three sections, named exactly and
+in this order, each with the evidence a reviewer would check:
 
-| Factor | Usual section |
-|--------|---------------|
-| perf | benchmark results, load test, profile |
-| merge | rollback plan, migration plan, feature-flag plan |
-| blast | API changes, rollout, affected consumers |
+| Factor | Section heading | What it says |
+|--------|-----------------|--------------|
+| perf | `## Performance` | the number or the mechanism that shows the impact |
+| merge | `## Merge Danger` | how the change is undone, and what that costs |
+| blast | `## Blast Radius` | who and what breaks if it is wrong |
 
-Use the PR's own numbering (`4.2`, `Rollout`, `§2`). If no such section exists, omit
-the reference by not passing a section, and put the evidence in the sentence —
-do not invent a section number.
+The card's pointer is that heading by default (`See Performance`). `--section` and
+`--<factor>-section` override it only when the pull request really uses another
+heading, such as `4.2`. `--body FILE` checks a body for the three headings, their
+order and non-empty content, so a pull request cannot be scored without them.
 
 ## 4. Render the card
 
@@ -100,10 +106,10 @@ when installed as a skill.
 PR_SCORE=./pr_score.py; [ -f "$PR_SCORE" ] || PR_SCORE=scripts/pr_score.py
 
 python3 "$PR_SCORE" 2 3 1 \
-  --perf-note  "p95 +12.4% on GET /search (n=3 runs); inside the 15% budget." \
-  --merge-note "Rollback = revert 2 commits; no data migration." \
-  --blast-note "Shared HTTP layer; 4 call sites, all covered by tests." \
-  --section 4.2 --title "acme/api#1284" \
+  --perf-note  "p95 +12.4% on GET /search (n=3)." \
+  --merge-note "Revert 2 commits; no migration." \
+  --blast-note "Shared HTTP layer; 4 call sites." \
+  --body body.md --title "acme/api#1284" \
   -o .github/badges/pr-1284
 ```
 
@@ -146,9 +152,27 @@ gh pr edit "$PR" --body-file body.md
 Then open the pull request: a rendered card is a picture; the words "PR score" as a
 link mean the image did not load.
 
+The body that carries the card also carries the three sections, in this shape:
+
+````md
+## Performance
+
+p95 +12.4% on GET /search (n=3 runs); inside the 15% budget.
+
+## Merge Danger
+
+Revert 2 commits; no data migration.
+
+## Blast Radius
+
+Shared HTTP layer; 4 call sites, all covered by tests.
+````
+
 ## Rules
 
 - Never invent benchmark numbers, section numbers or call-site counts.
+- A note that does not fit is an error to fix, not a card to crop; the three sections
+  are mandatory, named exactly and in order.
 - The grade is a summary, not a target: don't tune levels to reach a letter.
 - Grade weights are fixed: `0.30·perf + 0.35·merge + 0.35·blast` over 0–4, bands
   A < 0.75, B < 1.50, C < 2.25, D < 3.00, else E.
