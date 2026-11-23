@@ -54,6 +54,17 @@ on checkout"). If you have neither, the change is at most a 1 — say so.
 When torn between two levels, take the higher one for `merge` and `blast` (risk is
 asymmetric). For `perf`, take the lower one unless the evidence supports more.
 
+For `blast`, count the call sites instead of guessing. `blast_scan.py` (next to
+`pr_score.py`) diffs the branch, finds the functions the diff touches, counts their uses
+outside the definition (imports and tests reported separately) in one `git grep`, and
+suggests a level from the counts. It never returns 4 — justify system-wide by hand.
+
+```sh
+BLAST=./blast_scan.py; [ -f "$BLAST" ] || BLAST=scripts/blast_scan.py
+python3 "$BLAST" --base origin/main            # table
+python3 "$BLAST" --base origin/main --pr-score # --blast N --blast-note '...'
+```
+
 ## 2. Write the one-liners
 
 Under each meter sits one short sentence, then `See Performance`, `See Merge Danger` or

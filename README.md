@@ -102,6 +102,48 @@ Same input always produces byte-identical output — safe to regenerate in CI.
 SVG stays sharp at any size but is drawn with the viewer's fonts (GitHub does not
 load Inter). Commit the PNG when an exact match matters.
 
+## Blast radius from the diff
+
+`blast_scan.py` answers "how many places can this function change break" without a
+language server: it reads the diff, names the functions it touches, and counts their
+uses in one `git grep` pass.
+
+```sh
+./blast_scan.py --base origin/main              # table
+./blast_scan.py --base origin/main --json       # machine-readable
+./blast_scan.py --base origin/main --pr-score   # --blast 2 --blast-note '12 uses, ...'
+```
+
+```
+blast 2  Module-wide
+  function          definition            uses  files  modules  notes
+  parse_price       src/pricing.py:41       12      5        2  exported, 3 imports
+note: 9 uses, 4 files, 2 modules.
+```
+
+What counts and what does not:
+
+| Counted | Not counted |
+|---|---|
+| calls in code outside the definition | the definition line itself |
+| calls in other modules, weighted by module | `import`/`from ... import` lines (reported separately) |
+| tests separately (`test_uses`) | comments |
+| member calls as `.name(`, so an unrelated `name` is not counted | dynamic dispatch, reflection, string-built names |
+
+Suggested level: 0 no external use, 1 one module, 2 two to four modules (≤12 files),
+3 wider. Level 4 is never inferred — auth, billing and data models need a human.
+Vendored trees (`node_modules`, `vendor`, `dist`, ...) are skipped.
+
+In CI, `--base` falls back to `$GITHUB_BASE_REF`, then `origin/HEAD`, then `HEAD^`.
+Runs in tens of milliseconds on a few thousand files; `--symbol NAME` covers a diff
+that git cannot name (e.g. a change between functions).
+
+```sh
+R=$(./blast_scan.py --base origin/main --json)
+./pr_score.py 1 2 "$(echo "$R" | jq .blast.level)" \
+  --blast-note "$(echo "$R" | jq -r .blast.note)" -o badge
+```
+
 ## Scoring for agents
 
 `skill/SKILL.md` is the rubric: how to pick each level, what evidence is required,
