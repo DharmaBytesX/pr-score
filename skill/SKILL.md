@@ -121,7 +121,35 @@ The card's pointer is that heading by default (`See Performance`). `--section` a
 heading, such as `4.2`. `--body FILE` checks a body for the three headings, their
 order and non-empty content, so a pull request cannot be scored without them.
 
-## 4. Render the card
+## 4. Optional: the Agent rules line
+
+When an agent (you, in this session) wrote the change, add the Agent rules line. It shows how
+many of the instruction files that apply the agent read whole, and whether the change follows
+the ones it read. It is drawn under the card and never changes the grade. Skip it for a change
+written by a person: pass `--rules na` or leave it out.
+
+```sh
+RULES=./rules_scan.py; [ -f "$RULES" ] || RULES=scripts/rules_scan.py
+python3 "$RULES" sessions                                   # pick the session log(s)
+python3 "$RULES" context --session <id> --base origin/main -o "$TMP/ctx.json"
+python3 "$RULES" prompt --context "$TMP/ctx.json" -o "$TMP/prompt.md"
+```
+
+Start one fresh agent that did not write the change. Tell it to read `prompt.md` in full,
+follow it, open no other file, and reply with the JSON object only. Save its reply, unedited, as
+`verdict.json`. Then:
+
+```sh
+python3 "$RULES" score --context "$TMP/ctx.json" --verdict "$TMP/verdict.json" --pr-score
+python3 "$RULES" score --context "$TMP/ctx.json" --verdict "$TMP/verdict.json" --markdown
+```
+
+`--pr-score` prints `--rules N --rules-note '...'` for `pr_score.py`; `--markdown` prints the
+`## Agent Rules` section, which goes after `## Blast Radius`. When the agent read none of the
+files, `prompt` refuses and `score` needs no verdict (level 4). Keep `ctx.json`, `prompt.md`
+and `verdict.json` out of the repository: they come from a private session log.
+
+## 5. Render the card
 
 The generator (`pr_score.py`, stdlib only) ships with this skill: it is
 `./pr_score.py` in the pr-score repo, or `scripts/pr_score.py` next to this file
@@ -144,7 +172,7 @@ python3 "$PR_SCORE" 2 3 1 \
   the command exit 1 on grade D or E (usable as a CI gate).
 - `--theme dark` for dark-mode docs. Output is deterministic: same input, same bytes.
 
-## 5. Put it in the PR description
+## 6. Put it in the PR description
 
 Commit the PNG **and** the SVG. Embed the **PNG**: GitHub draws an SVG with its own
 fonts, and `raw.githubusercontent.com` does not serve a private repository's files to
@@ -202,6 +230,9 @@ Shared HTTP layer; 4 call sites, all covered by tests.
   are mandatory, named exactly and in order.
 - The grade is a summary, not a target: don't tune levels to reach a letter.
 - Grade weights are fixed: `0.30·perf + 0.35·merge + 0.35·blast` over 0–4, bands
-  A < 0.75, B < 1.50, C < 2.25, D < 3.00, else E.
+  A < 0.75, B < 1.50, C < 2.25, D < 3.00, else E. A factor at level 4 caps the grade at D.
+- The Agent rules line is never part of the grade. Never score it yourself, never write the
+  verdict yourself, and never edit the checker's answer: a fresh agent that did not write the
+  change answers the prompt.
 - If the PR is still in flux, score what is in the diff now and say so in the
   perf sentence rather than guessing the final state.

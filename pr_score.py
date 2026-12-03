@@ -20,7 +20,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 SCHEMA = 4
 MAX_LEVEL = 4
 
@@ -99,6 +99,30 @@ NOTES = {
 # total score (0.00 - 4.00) -> grade index (A..E)
 GRADE_LIMITS = (0.75, 1.50, 2.25, 3.00)
 
+# A factor at the top level caps the grade at D: the average alone hides one severe risk
+# (a destructive migration with nothing else would average to B).
+CAP_LEVEL = MAX_LEVEL
+CAP_GRADE = 3                                   # index of D
+
+# The optional fourth line: did the agent that wrote the change follow the repository's
+# instruction files? Drawn under the three factors; never part of the grade. rules_scan.py
+# measures it. "na" means no agent session log, which is never shown as a 0.
+RULES = {
+    "label": "Agent rules",
+    # a level comes from coverage or from broken rules, so its name fits both
+    "levels": ["Followed", "Small gap", "Several gaps", "Large gaps", "Not followed"],
+    "notes": [
+        "Every rule file read; every rule followed.",
+        "Most rule files read, or one minor rule broken.",
+        "Half the rule files read, or minor rules broken.",
+        "Few rule files read, or a must rule broken.",
+        "No rule file read, or must rules broken.",
+    ],
+    "na_label": "Not scored",
+    "na_note": "No agent session log; not scored.",
+    "section": "Agent Rules",
+}
+
 # ------------------------------------------------- Inter advance widths (em) --
 # Widths of Inter Regular from hmtx, used only to emulate CSS text-overflow:
 # ellipsis. Unknown characters fall back to 0.62em.
@@ -134,8 +158,11 @@ W, H = 800, 244
 BORDER, PAD = 1, 24
 
 
-def geometry() -> dict:
-    """All layout numbers, derived the same way the CSS box model does."""
+def geometry(with_rules: bool = False) -> dict:
+    """All layout numbers, derived the same way the CSS box model does.
+
+    with_rules adds the Agent rules line under a divider; the rest of the card does not move.
+    """
     x0 = BORDER + PAD                       # 25
     y0 = BORDER + PAD                       # 25
     header_h = 16
@@ -150,9 +177,15 @@ def geometry() -> dict:
     dims_h = 3 * 44
     dim_gap = (body_h - dims_h) / 2         # 13
 
+    divider_y = body_y + body_h + 16        # 235
+    rules_y = divider_y + 16                # 251
+    card_h = rules_y + 44 + PAD + BORDER if with_rules else H   # 320 or 244
+
     return {
         "card_w": W,
-        "card_h": H,
+        "card_h": card_h,
+        "divider_y": divider_y,
+        "rules_y": rules_y,
         "radius": 12,
         "x0": x0,
         "y0": y0,
@@ -245,11 +278,14 @@ REQUIRED_SECTIONS = {
 }
 
 
+NAMED_SECTIONS = set(REQUIRED_SECTIONS.values()) | {RULES["section"]}
+
+
 def ref_text(section) -> str:
     section = clean(section)
     if not section:
         return ""
-    return ("See " + section) if section in REQUIRED_SECTIONS.values() else ("See Section " + section)
+    return ("See " + section) if section in NAMED_SECTIONS else ("See Section " + section)
 
 
 def longest_fit(text: str, max_w: float, size: float) -> int:
@@ -264,13 +300,16 @@ def longest_fit(text: str, max_w: float, size: float) -> int:
     return lo
 
 
-def validate_notes(notes: dict, sections: dict) -> None:
+def validate_notes(notes: dict, sections: dict, rules: dict | None = None) -> None:
     """A one-liner must fit the card whole: the card never crops a sentence. Raises ValueError."""
     problems = []
-    for k in FACTOR_ORDER:
-        ref = ref_text(sections.get(k))
+    lines = [(k, notes[k], sections.get(k)) for k in FACTOR_ORDER]
+    if rules is not None:
+        lines.append(("rules", rules["note"], rules["section"]))
+    for k, note, section in lines:
+        ref = ref_text(section)
         avail = GEO["right_w"] - (GEO["caption_gap"] + text_w(ref, 14) if ref else 0)
-        note = clean(notes[k])
+        note = clean(note)
         if text_w(note, 14) > avail:
             fits = longest_fit(note, avail, 14)
             problems.append(
@@ -301,11 +340,45 @@ def total_score(levels: dict) -> float:
 
 
 def grade_for(score: float):
-    """Return (letter, index) for a 0..4 score."""
+    """Return (letter, index) for a 0..4 score: the bands only, without the cap."""
     idx = 0
     while idx < len(GRADE_LIMITS) and score >= GRADE_LIMITS[idx]:
         idx += 1
     return "ABCDE"[idx], idx
+
+
+def grade_of(levels: dict):
+    """Return (letter, index, capped_by) for three factor levels.
+
+    The weighted score picks a band; any factor at CAP_LEVEL then makes the grade D at best.
+    capped_by names the factors at CAP_LEVEL when the cap changed the letter, else [].
+    """
+    _, idx = grade_for(total_score(levels))
+    at_cap = [k for k in FACTOR_ORDER if levels[k] >= CAP_LEVEL]
+    if at_cap and idx < CAP_GRADE:
+        return "ABCDE"[CAP_GRADE], CAP_GRADE, at_cap
+    return "ABCDE"[idx], idx, []
+
+
+def parse_rules_level(value):
+    """--rules takes 0-4, or 'na' when there is no agent session log (never a 0)."""
+    if value is None:
+        return None
+    if str(value).strip().lower() in ("na", "n/a", "none"):
+        return "na"
+    return clamp_level(value)
+
+
+def rules_line(level, note=None, section=None) -> dict | None:
+    """The Agent rules line as render_svg and the JSON need it, or None when not requested."""
+    if level is None:
+        return None
+    if level == "na":
+        # no pointer: there is nothing in the pull request to point at
+        return {"level": None, "label": RULES["na_label"], "note": note or RULES["na_note"],
+                "section": None}
+    return {"level": level, "label": RULES["levels"][level], "note": note or RULES["notes"][level],
+            "section": section or RULES["section"]}
 
 
 def build_caption(note: str, section) -> str:
@@ -321,18 +394,59 @@ def build_caption(note: str, section) -> str:
 # ------------------------------------------------------------------ render
 
 
+def _row(add, g, t, dy, label, lv, level_name, note, section):
+    """One meter line: label, five segments, level name, then the note and its pointer.
+    lv None draws every segment empty (a line that is not scored)."""
+    col = RAMP[lv] if lv is not None else None
+    base = dy + 10 + 15 * 0.3635
+    add(
+        '<text x="%s" y="%.2f" font-family="%s" font-size="15" font-weight="600" '
+        'fill="%s">%s</text>'
+        % (g["right_x"], base, FONT_SANS, t["ink"], esc(label))
+    )
+    for i in range(5):
+        x = g["meter_x"] + i * (g["seg_w"] + g["seg_gap"])
+        add(
+            '<rect x="%s" y="%.1f" width="%d" height="%d" rx="2" fill="%s"/>'
+            % (x, dy + 5, g["seg_w"], g["seg_h"], col if lv is not None and i <= lv else t["empty"])
+        )
+    add(
+        '<text x="%s" y="%.2f" font-family="%s" font-size="15" font-weight="600" '
+        'fill="%s">%s</text>'
+        % (g["name_x"], base, FONT_SANS, t["ink"] if lv is not None else t["muted"], esc(level_name))
+    )
+
+    cap_y = dy + 24 + 10 + 14 * 0.328
+    note = clean(note)
+    ref = ref_text(section)
+    avail = g["right_w"] - (g["caption_gap"] + text_w(ref, 14) if ref else 0)
+    note = fit(note, avail, 14)
+    add(
+        '<text x="%s" y="%.2f" font-family="%s" font-size="14" fill="%s">%s</text>'
+        % (g["right_x"], cap_y, FONT_SANS, t["muted"], esc(note))
+    )
+    if ref:
+        add(
+            '<text x="%.2f" y="%.2f" font-family="%s" font-size="14" '
+            'font-weight="500" fill="%s">%s</text>'
+            % (g["right_x"] + text_w(note, 14) + g["caption_gap"], cap_y,
+               FONT_SANS, t["ink"], esc(ref))
+        )
+
+
 def render_svg(
     levels: dict,
     notes: dict,
     sections: dict,
     pr: str = "",
     theme: str = "light",
+    rules: dict | None = None,
 ) -> str:
     t = THEMES[theme]
-    g = GEO
+    g = geometry(rules is not None)
+    h = g["card_h"]
     pr = clean(pr)
-    score = total_score(levels)
-    letter, gi = grade_for(score)
+    letter, gi, capped_by = grade_of(levels)
 
     out = []
     add = out.append
@@ -341,16 +455,22 @@ def render_svg(
         "%s: %s. %s" % (FACTORS[k]["label"], FACTORS[k]["levels"][levels[k]], build_caption(notes[k], sections.get(k)))
         for k in FACTOR_ORDER
     )
+    if capped_by:
+        desc += " Capped at %s: %s at level %d." % (
+            letter, ", ".join(FACTORS[k]["label"].lower() for k in capped_by), CAP_LEVEL)
+    if rules is not None:
+        desc += " %s, not part of the grade: %s. %s" % (
+            RULES["label"], rules["label"], build_caption(rules["note"], rules["section"]))
 
     add(
         '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
-        'viewBox="0 0 %d %d" role="img" aria-label="%s">' % (W, H, W, H, esc(desc))
+        'viewBox="0 0 %d %d" role="img" aria-label="%s">' % (W, h, W, h, esc(desc))
     )
     add("<title>PR score: %s</title>" % letter)
     add("<desc>%s</desc>" % esc(desc))
     add(
         '<rect x="0.5" y="0.5" width="%d" height="%d" rx="%d" fill="%s" stroke="%s"/>'
-        % (W - 1, H - 1, g["radius"], t["bg"], t["line"])
+        % (W - 1, h - 1, g["radius"], t["bg"], t["line"])
     )
 
     # ---- header
@@ -411,43 +531,22 @@ def render_svg(
 
     # ---- factor rows
     for k, dy in zip(FACTOR_ORDER, g["dim_y"]):
-        spec = FACTORS[k]
         lv = levels[k]
-        col = RAMP[lv]
-        base = dy + 10 + 15 * 0.3635
-        add(
-            '<text x="%s" y="%.2f" font-family="%s" font-size="15" font-weight="600" '
-            'fill="%s">%s</text>'
-            % (g["right_x"], base, FONT_SANS, t["ink"], esc(spec["label"]))
-        )
-        for i in range(5):
-            x = g["meter_x"] + i * (g["seg_w"] + g["seg_gap"])
-            add(
-                '<rect x="%s" y="%.1f" width="%d" height="%d" rx="2" fill="%s"/>'
-                % (x, dy + 5, g["seg_w"], g["seg_h"], col if i <= lv else t["empty"])
-            )
-        add(
-            '<text x="%s" y="%.2f" font-family="%s" font-size="15" font-weight="600" '
-            'fill="%s">%s</text>'
-            % (g["name_x"], base, FONT_SANS, t["ink"], esc(spec["levels"][lv]))
-        )
+        _row(add, g, t, dy, FACTORS[k]["label"], lv, FACTORS[k]["levels"][lv],
+             notes[k], sections.get(k))
 
-        cap_y = dy + 24 + 10 + 14 * 0.328
-        note = clean(notes[k])
-        ref = ref_text(sections.get(k))
-        avail = g["right_w"] - (g["caption_gap"] + text_w(ref, 14) if ref else 0)
-        note = fit(note, avail, 14)
+    # ---- Agent rules line: under a divider, with "Not in the grade" where the scale sits
+    if rules is not None:
         add(
-            '<text x="%s" y="%.2f" font-family="%s" font-size="14" fill="%s">%s</text>'
-            % (g["right_x"], cap_y, FONT_SANS, t["muted"], esc(note))
+            '<line x1="%s" y1="%.1f" x2="%s" y2="%.1f" stroke="%s" stroke-width="1"/>'
+            % (g["x0"], g["divider_y"] + 0.5, g["edge"], g["divider_y"] + 0.5, t["line"])
         )
-        if ref:
-            add(
-                '<text x="%.2f" y="%.2f" font-family="%s" font-size="14" '
-                'font-weight="500" fill="%s">%s</text>'
-                % (g["right_x"] + text_w(note, 14) + g["caption_gap"], cap_y,
-                   FONT_SANS, t["ink"], esc(ref))
-            )
+        add(
+            '<text x="%s" y="%.2f" font-family="%s" font-size="10" fill="%s">Not in the grade</text>'
+            % (g["x0"], g["rules_y"] + 10 + 10 * 0.3635, FONT_SANS, t["muted"])
+        )
+        _row(add, g, t, g["rules_y"], RULES["label"], rules["level"], rules["label"],
+             rules["note"], rules["section"])
 
     add("</svg>")
     return "\n".join(out) + "\n"
@@ -492,6 +591,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="PR section for the %s one-liner" % k)
         ap.add_argument("--%s-note" % k, metavar="TEXT",
                         help="override the %s one-liner" % k)
+    ap.add_argument("--rules", metavar="N|na",
+                    help="optional Agent rules line, 0-4 or na (no session log); not part of the grade")
+    ap.add_argument("--rules-note", metavar="TEXT", help="override the Agent rules one-liner")
+    ap.add_argument("--rules-section", metavar="REF",
+                    help="PR section for the Agent rules one-liner (default: Agent Rules)")
     ap.add_argument("--section", metavar="REF", help="PR section for every factor (default: the required section names)")
     ap.add_argument("--body", metavar="FILE",
                     help="check a pull request body: ## Performance, ## Merge Danger and ## Blast Radius, in order, each filled")
@@ -530,6 +634,12 @@ def parse_args(argv):
             ap.error(str(exc))
     if len(args.positional) > len(FACTOR_ORDER):
         ap.error("too many positional levels (expected %d)" % len(FACTOR_ORDER))
+    try:
+        args.rules = parse_rules_level(args.rules)
+    except ValueError as exc:
+        ap.error("--rules: %s, or na" % exc)
+    if args.rules is None and (args.rules_note or args.rules_section):
+        ap.error("--rules-note and --rules-section need --rules")
     if not str(args.out).strip():
         ap.error("--out must not be empty")
     return args
@@ -551,12 +661,14 @@ def has_table(body: str) -> bool:
     return False
 
 
-def check_body(path) -> None:
+def check_body(path, extra_sections=()) -> None:
     """The pull request body must carry the three required sections, named exactly, in order, each with
-    content; the Performance section must carry the benchmark table."""
+    content; the Performance section must carry the benchmark table. extra_sections come after them
+    (## Agent Rules when the card carries a scored Agent rules line)."""
     text = Path(path).read_text(encoding="utf-8")
+    names = list(REQUIRED_SECTIONS.values()) + list(extra_sections)
     spots = []
-    for name in REQUIRED_SECTIONS.values():
+    for name in names:
         m = re.search(r"(?m)^##[ \t]+" + re.escape(name) + r"[ \t]*$", text)
         if not m:
             spots.append((name, None))
@@ -575,13 +687,13 @@ def check_body(path) -> None:
     if missing:
         raise ValueError(
             "the pull request body needs these sections, named exactly: %s (missing: %s)"
-            % (", ".join("## " + n for n in REQUIRED_SECTIONS.values()), ", ".join(missing))
+            % (", ".join("## " + n for n in names), ", ".join(missing))
         )
     at = [at for _, at in spots]
     if at != sorted(at):
         raise ValueError(
             "the sections must come in this order: %s"
-            % ", ".join("## " + n for n in REQUIRED_SECTIONS.values())
+            % ", ".join("## " + n for n in names)
         )
 
 
@@ -603,25 +715,33 @@ def main(argv=None) -> int:
     levels = {k: getattr(args, k) for k in FACTOR_ORDER}
     notes = {k: getattr(args, "%s_note" % k) or NOTES[k][levels[k]] for k in FACTOR_ORDER}
     sections = {k: getattr(args, "%s_section" % k) or args.section or REQUIRED_SECTIONS[k] for k in FACTOR_ORDER}
+    rules = rules_line(args.rules, args.rules_note, args.rules_section)
     pr = clean(args.title)
 
     try:
-        validate_notes(notes, sections)
+        validate_notes(notes, sections, rules)
         if args.body:
-            check_body(args.body)
+            # a scored Agent rules line points at its section, so the body must carry it
+            extra = [RULES["section"]] if rules and rules["section"] == RULES["section"] else []
+            check_body(args.body, extra)
     except (OSError, ValueError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
 
     score = total_score(levels)
-    letter, _ = grade_for(score)
+    letter, _, capped_by = grade_of(levels)
+    summary = "%s  %.2f/4   %s" % (letter, score,
+                                   "  ".join("%s=%d" % (k, levels[k]) for k in FACTOR_ORDER))
+    if capped_by:
+        summary += "   capped by %s" % ", ".join("%s=%d" % (k, levels[k]) for k in capped_by)
+    if rules is not None:
+        summary += "   rules=%s" % ("na" if rules["level"] is None else rules["level"])
 
     if args.check:
-        print("%s  %.2f/4   %s" % (letter, score,
-                                   "  ".join("%s=%d" % (k, levels[k]) for k in FACTOR_ORDER)))
+        print(summary)
         return 1 if (args.strict and letter in "DE") else 0
 
-    svg = render_svg(levels, notes, sections, pr, args.theme)
+    svg = render_svg(levels, notes, sections, pr, args.theme, rules)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -662,6 +782,7 @@ def main(argv=None) -> int:
         "score": score,
         "max_score": 4,
         "weights": dict(WEIGHTS),
+        "capped_by": capped_by,
         "factors": {
             k: {
                 "name": FACTORS[k]["label"],
@@ -673,6 +794,14 @@ def main(argv=None) -> int:
             for k in FACTOR_ORDER
         },
         "sections": {k: clean(sections[k]) for k in FACTOR_ORDER},
+        "rules": None if rules is None else {
+            "name": RULES["label"],
+            "level": rules["level"],
+            "scored": rules["level"] is not None,
+            "label": rules["label"],
+            "section": clean(rules["section"]) or None,
+            "note": build_caption(rules["note"], rules["section"]),
+        },
         "title": pr or None,
         "theme": args.theme,
         "files": written,
@@ -681,8 +810,7 @@ def main(argv=None) -> int:
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
-        print("%s  %.2f/4   %s" % (letter, score,
-                                   "  ".join("%s=%d" % (k, levels[k]) for k in FACTOR_ORDER)))
+        print(summary)
         print("wrote " + ", ".join(written))
 
     if args.strict and letter in "DE":
