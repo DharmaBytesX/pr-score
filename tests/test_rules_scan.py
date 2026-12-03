@@ -4,6 +4,7 @@ shows the agent read (whole or in part), the prompt for the checker, and the lev
     python3 -m unittest discover -s tests
 """
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,9 @@ FILES = {
     "fenced.md": "# should never be listed\n",
     "not-an-import.md": "# should never be listed\n",
     "backend/app.py": "def run():\n    return 1\n",
+    ".agents/rules/python.md": '---\npaths:\n  - "backend/**/*.py"\n---\n# Python\n\n- No print.\n',
+    ".agents/rules/frontend.md": '---\npaths: ["frontend/**/*.ts"]\n---\n# TS\n',
+    ".agents/rules/always.md": "# Always\n\n- Be brief.\n",
 }
 
 
@@ -53,6 +57,8 @@ def make_repo(root: Path) -> Path:
     for path, text in FILES.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(text)
+    (repo / ".claude").mkdir()
+    os.symlink("../.agents/rules", repo / ".claude" / "rules")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "base")
     (repo / "backend/app.py").write_text("def run():\n    print(TOKEN)\n    return 2\n")
@@ -75,6 +81,9 @@ def make_logs(root: Path, repo: Path) -> Path:
             {"path": str(Path.home() / ".claude/CLAUDE.md"), "type": "User"},
             {"path": r + "/CLAUDE.md", "type": "Project"}]}),
         entry(type="attachment", cwd=r, attachment={"type": "nested_memory", "path": r + "/AGENTS.md"}),
+        # Claude Code logs a path rule by its real path, behind the .claude/rules symlink
+        entry(type="attachment", cwd=r, attachment={"type": "nested_memory",
+                                                    "path": r + "/.agents/rules/python.md"}),
         # backend/AGENTS.md in two Read calls that together cover all 5 lines
         entry(type="user", cwd=r, toolUseResult={"type": "text", "file": {
             "filePath": r + "/backend/AGENTS.md", "startLine": 1, "numLines": 2, "totalLines": 5}}),
@@ -133,11 +142,28 @@ class InstructionFiles(Fixture):
         files = rules_scan.instruction_files(self.repo, head, ["backend/app.py"])
         self.assertEqual(
             [(f["path"], f["kind"], f["from"]) for f in files],
-            [("AGENTS.md", "folder", None),
+            [(".agents/rules/always.md", "rule", None),
+             (".agents/rules/python.md", "rule", None),
+             ("AGENTS.md", "folder", None),
              ("CLAUDE.md", "folder", None),
              ("backend/AGENTS.md", "folder", None),
              ("docs/guide.md", "link", "AGENTS.md"),
              ("rules/extra.md", "import", "AGENTS.md")])
+
+    def test_rule_paths_and_globs(self):
+        self.assertEqual(rules_scan.frontmatter_paths('---\npaths:\n  - "a/**"\n  - b.py\n---\nx'),
+                         ["a/**", "b.py"])
+        self.assertEqual(rules_scan.frontmatter_paths('---\npaths: ["x/*.ts", y]\n---\n'), ["x/*.ts", "y"])
+        self.assertIsNone(rules_scan.frontmatter_paths("# no front matter\n"))
+        self.assertIsNone(rules_scan.frontmatter_paths("---\ntitle: x\n---\n"))
+        g = rules_scan.glob_re
+        self.assertTrue(g("**/*.py").match("a.py"))
+        self.assertTrue(g("**/*.py").match("a/b/c.py"))
+        self.assertTrue(g("backend/**/*.py").match("backend/app.py"))
+        self.assertFalse(g("backend/**/*.py").match("frontend/app.py"))
+        self.assertTrue(g("infrahub_sdk/**").match("infrahub_sdk/ctl/x.py"))
+        self.assertFalse(g("tests/*.py").match("tests/unit/x.py"))
+        self.assertTrue(g("src/*.{ts,tsx}").match("src/a.tsx"))
 
     def test_a_folder_below_the_change_does_not_apply(self):
         head = git(self.repo, "rev-parse", "HEAD").strip()
@@ -223,8 +249,10 @@ class Context(Fixture):
             "backend/AGENTS.md": ("whole", ["read"], False),
             "docs/guide.md": ("partial", ["shell"], False),     # the sidechain read does not count
             "rules/extra.md": ("no", [], True),                 # read by a subagent only
+            ".agents/rules/always.md": ("no", [], False),
+            ".agents/rules/python.md": ("whole", ["auto"], False),
         })
-        self.assertEqual(ctx["coverage"], {"read": 3, "total": 5, "percent": 60.0})
+        self.assertEqual(ctx["coverage"], {"read": 4, "total": 7, "percent": 57.1})
         self.assertEqual(ctx["outside_reads"], 2)                # ~/.claude/CLAUDE.md, /etc/hosts
         self.assertEqual(ctx["changed_files"], ["backend/app.py"])
 
@@ -263,7 +291,7 @@ class PromptAndScore(Fixture):
 
     def test_prompt_holds_what_was_read_and_the_diff_only(self):
         text = self.prompt()
-        self.assertIn("(3 of 5 that apply)", text)
+        self.assertIn("(4 of 7 that apply)", text)
         self.assertIn("### backend/AGENTS.md", text)
         self.assertIn("- Never print secrets.", text)
         self.assertNotIn("### docs/guide.md", text)              # partly read: not given
@@ -284,7 +312,7 @@ class PromptAndScore(Fixture):
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads(r.stdout)
         self.assertEqual((res["coverage_level"], res["verdict_level"], res["level"]), (2, 3, 3))
-        self.assertEqual(res["note"], "3 of 5 rule files read; 1 must, 1 other rule broken.")
+        self.assertEqual(res["note"], "4 of 7 rule files read; 1 must, 1 other rule broken.")
         quoted = {r["rule"]: r["quoted"] for r in res["rules"]}
         self.assertTrue(quoted["Never print secrets."])
         self.assertFalse(quoted["Add a test."])                    # names what is missing
@@ -342,12 +370,12 @@ class PromptAndScore(Fixture):
         ctx = json.loads(self.ctx_path.read_text())
         for f in ctx["instructions"]:
             f["read"] = "no"
-        ctx["coverage"] = {"read": 0, "total": 5, "percent": 0.0}
+        ctx["coverage"] = {"read": 0, "total": 7, "percent": 0.0}
         self.ctx_path.write_text(json.dumps(ctx))
         r = run("score", "--context", str(self.ctx_path), "--json", cwd=self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads(r.stdout)
-        self.assertEqual((res["level"], res["note"]), (4, "0 of 5 rule files read."))
+        self.assertEqual((res["level"], res["note"]), (4, "0 of 7 rule files read."))
         r = run("prompt", "--context", str(self.ctx_path), cwd=self.repo)
         self.assertEqual(r.returncode, 2)
 

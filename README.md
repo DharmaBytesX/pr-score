@@ -162,6 +162,8 @@ never changes the letter. `rules_scan.py` measures it in two parts.
 **Coverage, without AI.** The instruction files that apply to the change are:
 
 - every `AGENTS.md`, `CLAUDE.md` and `.claude/CLAUDE.md` in a folder above a changed file;
+- every `.claude/rules` file (a symlinked folder is followed) whose `paths:` match a changed
+  file, or that has no `paths:`;
 - the files they `@import` (followed up to 5 levels);
 - the `.md` files they link to (one level, not followed further).
 

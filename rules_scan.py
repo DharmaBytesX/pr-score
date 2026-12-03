@@ -4,9 +4,9 @@
 Single file, standard library only. Measures the Agent rules line of pr_score.py in two parts:
 
 1. Coverage, without AI: the instruction files that apply to the changed files (AGENTS.md and
-   CLAUDE.md in every folder above a changed file, the files they @import, and the .md files
-   they link to), and how many of them the agent loaded whole, read from its Claude Code session
-   log.
+   CLAUDE.md in every folder above a changed file, .claude/rules files whose paths match a
+   changed file, the files they @import, and the .md files they link to), and how many of them
+   the agent loaded whole, read from its Claude Code session log.
 2. Compliance, by one separate agent: `prompt` writes the files the agent read and the diff into
    one prompt; a fresh agent that did not write the change answers rule by rule; `score` checks
    the answer and computes the level with a fixed formula.
@@ -35,6 +35,9 @@ from pathlib import Path
 VERSION = "1.0.0"
 
 RULE_NAMES = ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md")
+# Claude Code's path-scoped rules: loaded when the agent works on a file their `paths:` match,
+# or always when they have no `paths:`. Often a symlink to .agents/rules.
+RULE_DIRS = (".claude/rules",)
 DOC_EXT = (".md", ".mdx")
 IMPORT_DEPTH = 5
 
@@ -138,6 +141,72 @@ def links_of(text: str, path: str) -> list[str]:
     return out
 
 
+def frontmatter_paths(text: str):
+    """The `paths:` globs of a rule file's front matter, or None when it has none."""
+    if not text.startswith("---"):
+        return None
+    end = text.find("\n---", 3)
+    if end < 0:
+        return None
+    globs, inside, seen = [], False, False
+    for line in text[3:end].splitlines():
+        m = re.match(r"^paths\s*:\s*(.*)$", line)
+        if m:
+            seen, rest = True, m.group(1).strip()
+            if rest.startswith("["):
+                globs += [g.strip().strip("'\"") for g in rest.strip("[]").split(",") if g.strip()]
+            elif rest:
+                globs.append(rest.strip("'\""))
+            inside = not rest
+            continue
+        if inside:
+            item = re.match(r"^\s*-\s*(.+?)\s*$", line)
+            if item:
+                globs.append(item.group(1).strip("'\""))
+            elif line.strip() and not line[:1].isspace():
+                inside = False
+    return globs if seen else None
+
+
+def glob_re(glob: str) -> re.Pattern:
+    """A path glob as a regex: ** spans folders, * and ? stay inside one, {a,b} is a choice."""
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+            continue
+        if glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+            continue
+        c = glob[i]
+        if c == "*":
+            out += "[^/]*"
+        elif c == "?":
+            out += "[^/]"
+        elif c == "{" and "}" in glob[i:]:
+            j = glob.index("}", i)
+            out += "(?:" + "|".join(re.escape(x) for x in glob[i + 1:j].split(",")) + ")"
+            i = j
+        else:
+            out += re.escape(c)
+        i += 1
+    return re.compile("^" + out + "$")
+
+
+def rule_dir_files(repo: Path, commit: str, tree: set[str], links: set[str]) -> list[str]:
+    """The .md files in the rule folders, following a folder that is a symlink in git."""
+    out = []
+    for folder in RULE_DIRS:
+        real = folder
+        if folder in links:
+            real = norm_join(os.path.dirname(folder), show(repo, commit, folder).strip())
+            if not real:
+                continue
+        prefix = real.rstrip("/") + "/"
+        out += sorted(p for p in tree if p.startswith(prefix) and p.lower().endswith(DOC_EXT))
+    return out
+
+
 def ancestors(path: str) -> list[str]:
     """'' (the root) and every folder above path, root first."""
     parts = path.split("/")[:-1]
@@ -148,10 +217,18 @@ def instruction_files(repo: Path, commit: str, changed: list[str]) -> list[dict]
     """The instruction files that apply to the changed files, at commit.
 
     folder: AGENTS.md / CLAUDE.md / .claude/CLAUDE.md in a folder above a changed file
+    rule:   a .claude/rules file whose `paths:` match a changed file, or that has no `paths:`
     import: a file one of those @imports (followed up to IMPORT_DEPTH)
     link:   a .md file one of those links to (one level, not followed further)
     """
-    tree = set(git(repo, "ls-tree", "-r", "--name-only", "-z", commit).split("\0")) - {""}
+    tree, links = set(), set()
+    for item in git(repo, "ls-tree", "-r", "-z", commit).split("\0"):
+        if not item:
+            continue
+        meta, _, path = item.partition("\t")
+        tree.add(path)
+        if meta.startswith("120000"):
+            links.add(path)
     found: dict[str, dict] = {}
     texts: dict[str, str] = {}
 
@@ -167,6 +244,12 @@ def instruction_files(repo: Path, commit: str, changed: list[str]) -> list[dict]
                 if cand in tree and cand not in found:
                     found[cand] = {"path": cand, "kind": "folder", "from": None}
 
+    for path in rule_dir_files(repo, commit, tree, links):
+        globs = frontmatter_paths(text(path))
+        if path not in found and (globs is None or any(
+                glob_re(g).match(c) for g in globs for c in changed)):
+            found[path] = {"path": path, "kind": "rule", "from": None}
+
     frontier = sorted(found)
     for _ in range(IMPORT_DEPTH):
         nxt = []
@@ -179,7 +262,7 @@ def instruction_files(repo: Path, commit: str, changed: list[str]) -> list[dict]
         if not frontier:
             break
 
-    for path in sorted(p for p, f in found.items() if f["kind"] in ("folder", "import")):
+    for path in sorted(p for p, f in found.items() if f["kind"] in ("folder", "rule", "import")):
         for target in links_of(text(path), path):
             if target in tree and target not in found:
                 found[target] = {"path": target, "kind": "link", "from": path}
