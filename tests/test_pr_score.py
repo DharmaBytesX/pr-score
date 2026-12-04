@@ -135,9 +135,90 @@ class TestScoring(unittest.TestCase):
             for level in range(5):
                 levels = {k: 2 for k in pr_score.FACTOR_ORDER}
                 levels[factor] = level
-                idx = pr_score.grade_for(pr_score.total_score(levels))[1]
+                idx = pr_score.grade_of(levels)[1]
                 self.assertGreaterEqual(idx, prev)
                 prev = idx
+
+
+class GradeCap(unittest.TestCase):
+    def test_one_factor_at_4_makes_the_grade_d_at_best(self):
+        for factor in pr_score.FACTOR_ORDER:
+            levels = {k: 0 for k in pr_score.FACTOR_ORDER}
+            levels[factor] = 4
+            self.assertLess(pr_score.total_score(levels), 2.25)        # the average alone: B
+            self.assertEqual(pr_score.grade_of(levels), ("D", 3, [factor]))
+
+    def test_the_cap_never_improves_a_grade(self):
+        self.assertEqual(pr_score.grade_of({"perf": 4, "merge": 4, "blast": 0}), ("D", 3, []))
+        self.assertEqual(pr_score.grade_of({"perf": 4, "merge": 4, "blast": 4}), ("E", 4, []))
+        self.assertEqual(pr_score.grade_of({"perf": 3, "merge": 3, "blast": 2}), ("D", 3, []))
+        self.assertEqual(pr_score.grade_of({"perf": 0, "merge": 0, "blast": 3}), ("B", 1, []))
+
+    def test_cli_names_the_cap(self):
+        r = run("0", "4", "0", "--check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("D  1.40/4", r.stdout)
+        self.assertIn("capped by merge=4", r.stdout)
+        self.assertEqual(run("0", "4", "0", "--check", "--strict").returncode, 1)
+
+    def test_json_names_the_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = run("4", "0", "0", "--json", "--no-png", "-o", f"{d}/c")
+            data = json.loads(r.stdout)
+            self.assertEqual((data["grade"], data["score"], data["capped_by"]), ("D", 1.2, ["perf"]))
+            svg = Path(f"{d}/c.svg").read_text()
+            self.assertIn("Capped at D: performance at level 4.", svg)
+
+
+class AgentRulesLine(unittest.TestCase):
+    def card(self, *args):
+        d = tempfile.mkdtemp()
+        r = run("1", "2", "1", *args, "--json", "--no-png", "-o", f"{d}/c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout), Path(f"{d}/c.svg").read_text()
+
+    def test_without_rules_the_card_is_unchanged(self):
+        data, svg = self.card()
+        self.assertIsNone(data["rules"])
+        self.assertIn('height="244"', svg)
+        self.assertNotIn("Agent rules", svg)
+
+    def test_a_scored_line_is_drawn_under_the_factors(self):
+        data, svg = self.card("--rules", "3", "--rules-note", "9 of 12 rule files read; all followed.")
+        self.assertEqual(data["rules"]["level"], 3)
+        self.assertEqual(data["rules"]["label"], "Large gaps")
+        self.assertEqual(data["rules"]["note"], "9 of 12 rule files read; all followed. See Agent Rules")
+        self.assertIn('height="320"', svg)
+        for text in ("Agent rules", "Large gaps", "Not in the grade", "See Agent Rules"):
+            self.assertIn(text, svg)
+
+    def test_the_line_never_changes_the_grade(self):
+        for level in ("0", "4", "na"):
+            data, _ = self.card("--rules", level)
+            self.assertEqual(data["grade"], "B")
+
+    def test_na_is_not_scored_and_points_nowhere(self):
+        data, svg = self.card("--rules", "na")
+        self.assertEqual((data["rules"]["level"], data["rules"]["scored"]), (None, False))
+        self.assertIn("Not scored", svg)
+        self.assertNotIn("See Agent Rules", svg)
+
+    def test_rules_flags_are_checked(self):
+        self.assertEqual(run("1", "1", "1", "--rules", "5", "--no-png").returncode, 2)
+        self.assertEqual(run("1", "1", "1", "--rules-note", "x.", "--no-png").returncode, 2)
+        r = run("1", "1", "1", "--rules", "na", "--rules-section", "X", "--check")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no effect with --rules na", r.stderr)
+
+    def test_built_in_rules_notes_fit(self):
+        notes = {k: "ok" for k in pr_score.FACTOR_ORDER}
+        for level in list(range(5)) + ["na"]:
+            pr_score.validate_notes(notes, pr_score.REQUIRED_SECTIONS, pr_score.rules_line(level))
+
+    def test_render_is_deterministic(self):
+        _, a = self.card("--rules", "2", "--theme", "dark")
+        _, b = self.card("--rules", "2", "--theme", "dark")
+        self.assertEqual(a, b)
 
 
 class NoteFits(unittest.TestCase):
@@ -210,6 +291,23 @@ class BodySections(unittest.TestCase):
         table = "| Benchmark | Before | After |\n|---|---|---|"
         with self.assertRaises(ValueError):
             pr_score.check_body(self.write(body(table)))
+
+    def test_a_scored_rules_line_needs_its_section_after_blast_radius(self):
+        with_section = body() + "\n## Agent Rules\n9 of 12 read.\n"
+        pr_score.check_body(self.write(with_section), ["Agent Rules"])
+        with self.assertRaises(ValueError):
+            pr_score.check_body(self.write(body()), ["Agent Rules"])
+        before = body().replace("## Performance", "## Agent Rules\nx\n\n## Performance")
+        with self.assertRaises(ValueError):
+            pr_score.check_body(self.write(before), ["Agent Rules"])
+
+    def test_the_body_flag_needs_agent_rules_only_when_scored(self):
+        path = self.write(body())
+        r = run("1", "1", "1", "--rules", "2", "--body", str(path), "--check")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Agent Rules", r.stderr)
+        r = run("1", "1", "1", "--rules", "na", "--body", str(path), "--check")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_body_flag_checks_the_sections(self):
         with tempfile.TemporaryDirectory() as d:

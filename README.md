@@ -71,6 +71,12 @@ reference. Long text is ellipsised; the `See Section` pointer is always kept.
 | 2.25 – 3.00 | D |
 | 3.00 – 4.00 | E |
 
+A factor at level 4 caps the grade at **D**: the grade cannot be better than D, whatever the
+average. Without the cap, a destructive migration with nothing else (`0 4 0`, score 1.40) would
+be a B. The score stays the weighted average; `--check` and `--json` name the factor that
+capped the grade (`capped by merge=4`, `"capped_by": ["merge"]`). With `--strict`, any factor
+at level 4 now exits 1.
+
 ## Options
 
 | Flag | Meaning |
@@ -79,6 +85,9 @@ reference. Long text is ellipsised; the `See Section` pointer is always kept.
 | `--section X` | PR section for all factors |
 | `--{perf,merge,blast}-section X` | per-factor section |
 | `--{perf,merge,blast}-note TEXT` | per-factor one-liner |
+| `--rules N\|na` | optional Agent rules line, 0–4, or `na` when there is no session log; not part of the grade |
+| `--rules-note TEXT` | Agent rules one-liner |
+| `--rules-section X` | Agent rules pointer (default `Agent Rules`) |
 | `--title TEXT` | top-right label, e.g. `acme/api#123` |
 | `--theme light\|dark` | card theme |
 | `--json` | machine-readable result on stdout |
@@ -143,6 +152,66 @@ R=$(./blast_scan.py --base origin/main --json)
 ./pr_score.py 1 2 "$(echo "$R" | jq .blast.level)" \
   --blast-note "$(echo "$R" | jq -r .blast.note)" -o badge
 ```
+
+## Agent rules from the session log
+
+An optional fourth line under the card answers "did the agent that wrote this change follow the
+repository's instruction files?". It is drawn under a divider, marked "Not in the grade", and
+never changes the letter. `rules_scan.py` measures it in two parts.
+
+**Coverage, without AI.** The instruction files that apply to the change are:
+
+- every `AGENTS.md`, `CLAUDE.md` and `.claude/CLAUDE.md` in a folder above a changed file;
+- every `.claude/rules` file (a symlinked folder is followed) whose `paths:` match a changed
+  file, or that has no `paths:`;
+- the files they `@import` (followed up to 5 levels);
+- the `.md` files they link to (one level, not followed further).
+
+The Claude Code session log says which of these the agent had in its context, and whether it
+saw them whole: files Claude Code loaded on its own, files attached to a message, the Read tool
+(with the lines it returned), and `cat`, `head`, `tail` and `sed -n` in shell commands. Output
+piped into `head` counts for the lines that come out; piped into `grep` or `wc`, it counts as
+partly read. Only a file seen whole counts as read. A file that only a subagent read does not
+count, because a subagent's read does not put the rules in the author's context, and review
+subagents read the rules after the code is written.
+
+**Compliance, by one separate agent.** `prompt` writes one prompt with the instruction files the
+agent read whole and the diff. A fresh agent that did not write the change answers rule by rule
+(followed, broken, not relevant), with a line of the diff as evidence for each broken rule.
+`score` checks the shape of the answer and computes the level.
+
+```sh
+./rules_scan.py sessions                                    # session logs that worked here
+./rules_scan.py context --session latest --base origin/main -o ctx.json
+./rules_scan.py prompt --context ctx.json -o prompt.md      # give it to a fresh agent
+./rules_scan.py score --context ctx.json --verdict verdict.json --pr-score
+./rules_scan.py score --context ctx.json --verdict verdict.json --markdown   # ## Agent Rules
+```
+
+The level is the worse of two:
+
+| Level | Coverage (instruction files read whole) | Verdict (rules broken) |
+|------:|------------------------------------------|------------------------|
+| 0 | all | none |
+| 1 | 75% or more | one "should" rule |
+| 2 | 50% or more | several "should" rules |
+| 3 | some | one "must" rule |
+| 4 | none | several "must" rules |
+
+A rule is "must" when it says must, never, always, required, do not or RULE. With no session
+log, or no instruction file that applies, the line shows "Not scored", never 0. A scored line
+points at `## Agent Rules`, so `--body` then also requires that section after `## Blast Radius`.
+
+Limits:
+
+- Claude Code session logs only; opencode and Codex logs are not read.
+- Session logs hold private data: run it on the machine that has them, not in CI. Only paths
+  inside the repository reach the prompt.
+- The checker judges the diff, so it cannot judge rules about the process (run the linter,
+  do not commit without being asked). It answers "not relevant" for those.
+- Reads through other tools (an editor, `awk`, a script) are not seen.
+- `--session` is repeatable when a change spans several sessions; `--log-root` maps another
+  path of the same repository (a moved clone).
 
 ## Scoring for agents
 
