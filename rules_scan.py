@@ -193,18 +193,71 @@ def glob_re(glob: str) -> re.Pattern:
     return re.compile("^" + out + "$")
 
 
-def rule_dir_files(repo: Path, commit: str, tree: set[str], links: set[str]) -> list[str]:
-    """The .md files in the rule folders, following a folder that is a symlink in git."""
-    out = []
-    for folder in RULE_DIRS:
-        real = folder
-        if folder in links:
-            real = norm_join(os.path.dirname(folder), show(repo, commit, folder).strip())
-            if not real:
+class GitTree:
+    """The files of one commit, with symlinks resolved the way a checkout resolves them.
+
+    A symlinked instruction file (CLAUDE.md -> AGENTS.md) or folder (.claude/rules ->
+    .agents/rules) is the file it points to: one entry, read through either path.
+    """
+
+    def __init__(self, repo: Path, commit: str):
+        self.repo, self.commit = repo, commit
+        self.files, self.links = set(), set()
+        for item in git(repo, "ls-tree", "-r", "-z", commit).split("\0"):
+            if not item:
                 continue
+            meta, _, path = item.partition("\t")
+            (self.links if meta.startswith("120000") else self.files).add(path)
+        self._targets: dict[str, str | None] = {}
+        self._texts: dict[str, str] = {}
+
+    def _target(self, link: str) -> str | None:
+        if link not in self._targets:
+            self._targets[link] = norm_join(os.path.dirname(link), show(self.repo, self.commit, link).strip())
+        return self._targets[link]
+
+    def real(self, path: str, hops: int = 20) -> str | None:
+        """path with every symlink in it replaced by its target; None when it leaves the repo."""
+        parts = [p for p in path.split("/") if p]
+        i = 1
+        while i <= len(parts):
+            prefix = "/".join(parts[:i])
+            if prefix in self.links:
+                target = self._target(prefix)
+                hops -= 1
+                if target is None or hops < 0:
+                    return None
+                parts = [p for p in target.split("/") if p not in ("", ".")] + parts[i:]
+                i = 1
+                continue
+            i += 1
+        return "/".join(parts)
+
+    def file(self, path: str) -> str | None:
+        """The regular file that path reaches, or None."""
+        real = self.real(path)
+        return real if real in self.files else None
+
+    def text(self, path: str) -> str:
+        if path not in self._texts:
+            self._texts[path] = show(self.repo, self.commit, path)
+        return self._texts[path]
+
+
+def rule_dir_files(tree: GitTree) -> list[str]:
+    """The .md files in the rule folders, through a folder or file that is a symlink."""
+    out = set()
+    for folder in RULE_DIRS:
+        real = tree.real(folder)
+        if not real:
+            continue
         prefix = real.rstrip("/") + "/"
-        out += sorted(p for p in tree if p.startswith(prefix) and p.lower().endswith(DOC_EXT))
-    return out
+        for p in tree.files | tree.links:
+            if p.startswith(prefix) and p.lower().endswith(DOC_EXT):
+                f = tree.file(p)
+                if f:
+                    out.add(f)
+    return sorted(out)
 
 
 def ancestors(path: str) -> list[str]:
@@ -213,38 +266,28 @@ def ancestors(path: str) -> list[str]:
     return [""] + ["/".join(parts[: i + 1]) for i in range(len(parts))]
 
 
-def instruction_files(repo: Path, commit: str, changed: list[str]) -> list[dict]:
+def instruction_files(repo: Path, commit: str, changed: list[str], tree: GitTree | None = None) -> list[dict]:
     """The instruction files that apply to the changed files, at commit.
 
     folder: AGENTS.md / CLAUDE.md / .claude/CLAUDE.md in a folder above a changed file
     rule:   a .claude/rules file whose `paths:` match a changed file, or that has no `paths:`
     import: a file one of those @imports (followed up to IMPORT_DEPTH)
     link:   a .md file one of those links to (one level, not followed further)
-    """
-    tree, links = set(), set()
-    for item in git(repo, "ls-tree", "-r", "-z", commit).split("\0"):
-        if not item:
-            continue
-        meta, _, path = item.partition("\t")
-        tree.add(path)
-        if meta.startswith("120000"):
-            links.add(path)
-    found: dict[str, dict] = {}
-    texts: dict[str, str] = {}
 
-    def text(path: str) -> str:
-        if path not in texts:
-            texts[path] = show(repo, commit, path)
-        return texts[path]
+    A symlink counts as the file it points to, so each file is listed once, by its real path.
+    """
+    tree = tree or GitTree(repo, commit)
+    text = tree.text
+    found: dict[str, dict] = {}
 
     for path in sorted(changed):
         for folder in ancestors(path):
             for name in RULE_NAMES:
-                cand = (folder + "/" + name) if folder else name
-                if cand in tree and cand not in found:
-                    found[cand] = {"path": cand, "kind": "folder", "from": None}
+                real = tree.file((folder + "/" + name) if folder else name)
+                if real and real not in found:
+                    found[real] = {"path": real, "kind": "folder", "from": None}
 
-    for path in rule_dir_files(repo, commit, tree, links):
+    for path in rule_dir_files(tree):
         globs = frontmatter_paths(text(path))
         if path not in found and (globs is None or any(
                 glob_re(g).match(c) for g in globs for c in changed)):
@@ -255,17 +298,19 @@ def instruction_files(repo: Path, commit: str, changed: list[str]) -> list[dict]
         nxt = []
         for path in frontier:
             for target in imports_of(text(path), path):
-                if target in tree and target not in found:
-                    found[target] = {"path": target, "kind": "import", "from": path}
-                    nxt.append(target)
+                real = tree.file(target)
+                if real and real not in found:
+                    found[real] = {"path": real, "kind": "import", "from": path}
+                    nxt.append(real)
         frontier = sorted(nxt)
         if not frontier:
             break
 
     for path in sorted(p for p, f in found.items() if f["kind"] in ("folder", "rule", "import")):
         for target in links_of(text(path), path):
-            if target in tree and target not in found:
-                found[target] = {"path": target, "kind": "link", "from": path}
+            real = tree.file(target)
+            if real and real not in found:
+                found[real] = {"path": real, "kind": "link", "from": path}
 
     for path, entry in found.items():
         entry["lines"] = len(text(path).splitlines())
@@ -356,6 +401,9 @@ def resolve_sessions(values: list[str], base: Path, roots: list[str]) -> list[Pa
 
 
 SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")"}
+# 2>file, 2>&1, 3>>log: another stream than the one the reader prints to; 1>file is stdout
+OTHER_FD_REDIRECT = re.compile(r"(?<![\w&>])[02-9]>>?(?:&[0-9-]|\s*[^\s;&|<>]+)")
+STDOUT_FD_REDIRECT = re.compile(r"(?<![\w&>])1>")
 REDIRECTS = {">", ">>", "2>", "&>", ">&", "<<", "<<<", "<"}
 WHOLE_READERS = {"cat", "bat", "less", "more", "nl", "view"}
 PREFIXES = {"sudo", "command", "time", "nice", "env", "exec"}
@@ -442,6 +490,7 @@ def shell_reads(command: str, cwd: str) -> list[dict]:
     Paths resolve against the working folder of the call and any cd before them.
     """
     try:
+        command = STDOUT_FD_REDIRECT.sub(">", OTHER_FD_REDIRECT.sub(" ", command))
         lex = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         tokens = list(lex)
@@ -478,17 +527,20 @@ def shell_reads(command: str, cwd: str) -> list[dict]:
         if not parsed or not parsed[0]:
             continue
         files, start, end, tail_n = parsed
-        if sep == "|" and idx + 1 < len(segments):
-            nxt = strip(segments[idx + 1][0])
+        j = idx
+        while segments[j][1] == "|" and j + 1 < len(segments):     # every later stage counts
+            nxt = strip(segments[j + 1][0])
             ncmd = os.path.basename(nxt[0]) if nxt else ""
             npar = _reader(ncmd, nxt[1:]) if nxt else None
-            whole_first = start <= 1 and end is None and tail_n is None
+            whole = start <= 1 and end is None and tail_n is None
             if npar is not None and not npar[0] and ncmd in WHOLE_READERS:
                 pass                                # | cat, | less: shown as it is
-            elif npar is not None and not npar[0] and whole_first:
+            elif npar is not None and not npar[0] and whole:
                 start, end, tail_n = npar[1], npar[2], npar[3]
             else:
-                start, end, tail_n = 1, 0, None     # filtered or counted: never whole
+                start, end, tail_n = 1, 0, None     # filtered, counted or cut twice: never whole
+                break
+            j += 1
         for f in files:
             path = os.path.normpath(os.path.join(here, os.path.expanduser(f)))
             reads.append({"path": path, "start": start, "end": end, "tail": tail_n})
@@ -503,11 +555,20 @@ def reads_in_log(path: Path, main_only: bool = True) -> list[dict]:
     via read:     the Read tool, with the lines it returned
     via shell:    cat / head / tail / sed -n in a shell command
     """
-    out = []
+    out, refused = [], set()
     for e in iter_entries(path):
         if main_only and e.get("isSidechain") is True:
             continue
         kind = e.get("type")
+        if kind == "user" and isinstance((e.get("message") or {}).get("content"), list):
+            for block in e["message"]["content"]:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    body = block.get("content")
+                    if isinstance(body, list):
+                        body = " ".join(b.get("text", "") for b in body if isinstance(b, dict))
+                    # "Exit code N" ran and showed its output; a refused call never ran
+                    if not str(body or "").startswith("Exit code"):
+                        refused.add(block.get("tool_use_id"))
         if kind == "attachment" and isinstance(e.get("attachment"), dict):
             att = e["attachment"]
             if att.get("type") == "nested_memory" and att.get("path"):
@@ -535,8 +596,9 @@ def reads_in_log(path: Path, main_only: bool = True) -> list[dict]:
                     command = (block.get("input") or {}).get("command") or ""
                     for r in shell_reads(command, e.get("cwd") or "/"):
                         r["via"] = "shell"
+                        r["tool_id"] = block.get("id")
                         out.append(r)
-    return out
+    return [r for r in out if r.get("tool_id") is None or r["tool_id"] not in refused]
 
 
 def _read_range(path: str, info, via: str) -> dict:
@@ -604,6 +666,8 @@ def build_context(repo: Path, sessions: list[Path], base: str, head: str,
         for sub in sorted((s.parent / s.stem / "subagents").glob("*.jsonl")):
             sub_events += reads_in_log(sub, main_only=False)
 
+    tree = GitTree(repo, head_commit)
+
     def by_path(events):
         grouped: dict[str, list[dict]] = {}
         outside = 0
@@ -612,7 +676,7 @@ def build_context(repo: Path, sessions: list[Path], base: str, head: str,
             if rel is None:
                 outside += 1
                 continue
-            grouped.setdefault(rel, []).append(ev)
+            grouped.setdefault(tree.real(rel) or rel, []).append(ev)
         return grouped, outside
 
     main, ctx["outside_reads"] = by_path(main_events)
@@ -621,7 +685,7 @@ def build_context(repo: Path, sessions: list[Path], base: str, head: str,
         ctx["reason"] = "The session logs never read a file of this repository."
         return ctx
 
-    files = instruction_files(repo, head_commit, changed)
+    files = instruction_files(repo, head_commit, changed, tree)
     if not files:
         ctx["reason"] = "No instruction file applies to the changed files."
         return ctx
@@ -651,6 +715,7 @@ For every rule in these instruction files that applies to this change, give one 
   When the rule asks for something the diff lacks (a test, a changelog entry), say what is missing.
 - "not_relevant": the rule is about other work. You may leave these out.
 "severity" is "must" when the rule says must, never, always, required, do not or RULE; otherwise "should".
+When two files state the same rule, give one verdict for it.
 Do not invent rules, and do not judge anything that no rule mentions.
 
 Answer with one JSON object and nothing else:
@@ -717,9 +782,15 @@ def check_verdict(data: dict, read_paths: set[str], diff: str) -> list[dict]:
         if not isinstance(r, dict):
             problems.append("%s is not an object" % where)
             continue
-        if r.get("file") not in read_paths:
-            problems.append("%s: file %r is not one of the files the checker was given" % (where, r.get("file")))
-        if not str(r.get("rule") or "").strip():
+        bad = [k for k in ("file", "rule", "severity", "verdict") if not isinstance(r.get(k), str)]
+        if r.get("evidence") is not None and not isinstance(r.get("evidence"), str):
+            bad.append("evidence")
+        if bad:
+            problems.append("%s: %s must be text" % (where, ", ".join(bad)))
+            continue
+        if r["file"] not in read_paths:
+            problems.append("%s: file %r is not one of the files the checker was given" % (where, r["file"]))
+        if not r["rule"].strip():
             problems.append("%s: empty rule" % where)
         if r.get("verdict") not in VERDICTS:
             problems.append("%s: verdict must be one of %s" % (where, ", ".join(VERDICTS)))
@@ -737,6 +808,20 @@ def check_verdict(data: dict, read_paths: set[str], diff: str) -> list[dict]:
     if problems:
         raise ScanError("the verdict does not fit the expected shape:\n  " + "\n  ".join(problems))
     return rules
+
+
+def count_broken(rules: list[dict]) -> tuple[int, int]:
+    """(must, should) broken, one per evidence: the same diff line or missing item reported
+    under two rules, or the same rule stated in two files, counts once, at its higher severity."""
+    worst: dict[str, str] = {}
+    for r in rules:
+        if r["verdict"] != "broken":
+            continue
+        key = squash(r["evidence"]).lower()
+        if worst.get(key) != "must":
+            worst[key] = r["severity"]
+    must = sum(1 for v in worst.values() if v == "must")
+    return must, len(worst) - must
 
 
 def coverage_level(read: int, total: int) -> int:
@@ -786,8 +871,7 @@ def score(repo: Path, ctx: dict, verdict_text: str | None) -> dict:
         diff = git(repo, "diff", "--no-color", "--no-ext-diff",
                    "%s...%s" % (ctx["base_commit"], ctx["head_commit"]), "--")
         rules = check_verdict(parse_verdict(verdict_text), read_paths, diff)
-    must = sum(1 for r in rules if r["verdict"] == "broken" and r["severity"] == "must")
-    should = sum(1 for r in rules if r["verdict"] == "broken" and r["severity"] == "should")
+    must, should = count_broken(rules)
     c_level = coverage_level(cov["read"], cov["total"])
     v_level = verdict_level(must, should)
     level = max(c_level, v_level)

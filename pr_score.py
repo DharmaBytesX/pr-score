@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """pr_score.py - render a deterministic "PR score" card (nutri-score style).
 
-Single file, standard library only. 800x244 card, light or dark, SVG + PNG.
+Single file, standard library only. 800x244 card (800x320 with the Agent rules line), light or
+dark, SVG + PNG.
 
     ./pr_score.py --perf 2 --merge 3 --blast 1 --section 4.2 -o badge
     ./pr_score.py 2 3 1 --perf-section 4.2 --merge-section 5 --json
@@ -640,6 +641,8 @@ def parse_args(argv):
         ap.error("--rules: %s, or na" % exc)
     if args.rules is None and (args.rules_note or args.rules_section):
         ap.error("--rules-note and --rules-section need --rules")
+    if args.rules == "na" and args.rules_section:
+        ap.error("--rules-section has no effect with --rules na: a line that is not scored points nowhere")
     if not str(args.out).strip():
         ap.error("--out must not be empty")
     return args

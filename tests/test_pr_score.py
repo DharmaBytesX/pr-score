@@ -206,6 +206,9 @@ class AgentRulesLine(unittest.TestCase):
     def test_rules_flags_are_checked(self):
         self.assertEqual(run("1", "1", "1", "--rules", "5", "--no-png").returncode, 2)
         self.assertEqual(run("1", "1", "1", "--rules-note", "x.", "--no-png").returncode, 2)
+        r = run("1", "1", "1", "--rules", "na", "--rules-section", "X", "--check")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no effect with --rules na", r.stderr)
 
     def test_built_in_rules_notes_fit(self):
         notes = {k: "ok" for k in pr_score.FACTOR_ORDER}

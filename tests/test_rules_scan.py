@@ -59,6 +59,7 @@ def make_repo(root: Path) -> Path:
         (repo / path).write_text(text)
     (repo / ".claude").mkdir()
     os.symlink("../.agents/rules", repo / ".claude" / "rules")
+    os.symlink("AGENTS.md", repo / "backend" / "CLAUDE.md")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "base")
     (repo / "backend/app.py").write_text("def run():\n    print(TOKEN)\n    return 2\n")
@@ -88,7 +89,7 @@ def make_logs(root: Path, repo: Path) -> Path:
         entry(type="user", cwd=r, toolUseResult={"type": "text", "file": {
             "filePath": r + "/backend/AGENTS.md", "startLine": 1, "numLines": 2, "totalLines": 5}}),
         entry(type="user", cwd=r, toolUseResult={"type": "text", "file": {
-            "filePath": r + "/backend/AGENTS.md", "startLine": 3, "numLines": 3, "totalLines": 5}}),
+            "filePath": r + "/backend/CLAUDE.md", "startLine": 3, "numLines": 3, "totalLines": 5}}),
         # the guide piped into head: only 3 of its 7 lines reach the agent
         entry(type="assistant", cwd=str(repo.parent), message={"content": [{
             "type": "tool_use", "name": "Bash",
@@ -165,6 +166,16 @@ class InstructionFiles(Fixture):
         self.assertFalse(g("tests/*.py").match("tests/unit/x.py"))
         self.assertTrue(g("src/*.{ts,tsx}").match("src/a.tsx"))
 
+    def test_a_symlinked_rule_file_is_its_target_once(self):
+        head = git(self.repo, "rev-parse", "HEAD").strip()
+        tree = rules_scan.GitTree(self.repo, head)
+        self.assertEqual(tree.file("backend/CLAUDE.md"), "backend/AGENTS.md")
+        self.assertEqual(tree.file(".claude/rules/python.md"), ".agents/rules/python.md")
+        self.assertIsNone(tree.file("backend/missing.md"))
+        paths = [f["path"] for f in rules_scan.instruction_files(self.repo, head, ["backend/app.py"])]
+        self.assertNotIn("backend/CLAUDE.md", paths)
+        self.assertEqual(paths.count("backend/AGENTS.md"), 1)
+
     def test_a_folder_below_the_change_does_not_apply(self):
         head = git(self.repo, "rev-parse", "HEAD").strip()
         paths = {f["path"] for f in rules_scan.instruction_files(self.repo, head, ["README"])}
@@ -205,6 +216,17 @@ class ShellReads(unittest.TestCase):
         self.assertEqual(self.reads("tail -n +1 A.md"), [("/repo/A.md", 1, None, None)])
         self.assertEqual(self.reads("sed -n '20,30p' A.md"), [("/repo/A.md", 20, 30, None)])
 
+    def test_redirects_of_other_streams_keep_the_read(self):
+        self.assertEqual(self.reads("cat A.md 2>/dev/null"), [("/repo/A.md", 1, None, None)])
+        self.assertEqual(self.reads("cat A.md 2>&1"), [("/repo/A.md", 1, None, None)])
+        self.assertEqual(self.reads("head -n 200 A.md 2> err.txt"), [("/repo/A.md", 1, 200, None)])
+        self.assertEqual(self.reads("cat A.md 1>out.md"), [])
+
+    def test_every_stage_of_a_pipeline_counts(self):
+        self.assertEqual(self.reads("cat A.md | head -n 1000 | grep -i test"), [("/repo/A.md", 1, 0, None)])
+        self.assertEqual(self.reads("cat A.md | head -5 | cat"), [("/repo/A.md", 1, 5, None)])
+        self.assertEqual(self.reads("cat A.md | head -50 | head -5"), [("/repo/A.md", 1, 0, None)])
+
     def test_output_to_a_file_and_other_commands_are_not_reads(self):
         self.assertEqual(self.reads("cat A.md > B.md"), [])
         self.assertEqual(self.reads("grep -n rule A.md"), [])
@@ -212,6 +234,29 @@ class ShellReads(unittest.TestCase):
 
     def test_unbalanced_quotes_are_skipped(self):
         self.assertEqual(self.reads("cat 'A.md"), [])
+
+
+class RefusedCommands(unittest.TestCase):
+    def log(self, results):
+        d = Path(tempfile.mkdtemp())
+        lines = []
+        for i, (body, error) in enumerate(results):
+            lines.append(entry(type="assistant", cwd="/repo", message={"content": [{
+                "type": "tool_use", "id": "t%d" % i, "name": "Bash",
+                "input": {"command": "cat F%d.md" % i}}]}))
+            lines.append(entry(type="user", cwd="/repo", message={"content": [{
+                "type": "tool_result", "tool_use_id": "t%d" % i, "is_error": error, "content": body}]}))
+        (d / "s.jsonl").write_text("".join(lines))
+        return sorted(r["path"] for r in rules_scan.reads_in_log(d / "s.jsonl"))
+
+    def test_a_command_that_never_ran_is_not_a_read(self):
+        reads = self.log([
+            ("# rules", False),                                                # ran
+            ("Exit code 1\n# rules", True),                                    # ran, failed later
+            ("Permission for this command was denied", True),                  # never ran
+            ([{"type": "text", "text": "The user doesn't want to proceed"}], True),
+        ])
+        self.assertEqual(reads, ["/repo/F0.md", "/repo/F1.md"])
 
 
 class Coverage(unittest.TestCase):
@@ -354,6 +399,30 @@ class PromptAndScore(Fixture):
                     cwd=self.repo)
             self.assertEqual(r.returncode, 2, rules)
             self.assertIn("does not fit", r.stderr)
+
+    def test_one_violation_reported_under_two_rules_counts_once(self):
+        v = self.verdict([
+            {"file": "AGENTS.md", "rule": "Never print secrets.", "severity": "must",
+             "verdict": "broken", "evidence": "print(TOKEN)"},
+            {"file": "backend/AGENTS.md", "rule": "Log with the logger.", "severity": "should",
+             "verdict": "broken", "evidence": " print(TOKEN) "},
+        ])
+        r = run("score", "--context", str(self.ctx_path), "--verdict", str(v), "--json", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)
+        self.assertEqual((res["broken"], res["verdict_level"]), ({"must": 1, "should": 0}, 3))
+
+    def test_a_field_of_the_wrong_type_is_refused_not_a_crash(self):
+        v = self.verdict([{"file": ["AGENTS.md"], "rule": "x", "severity": "must", "verdict": "followed"}])
+        r = run("score", "--context", str(self.ctx_path), "--verdict", str(v), cwd=self.repo)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("file must be text", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_prompt_shows_the_target_of_a_symlinked_file(self):
+        text = self.prompt()
+        self.assertNotIn("### backend/CLAUDE.md", text)
+        self.assertIn("- Use type hints.", text)
 
     def test_a_fenced_json_answer_is_accepted(self):
         path = self.ctx_path.parent / "fenced.json"
