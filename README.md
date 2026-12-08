@@ -1,6 +1,6 @@
 # pr-score
 
-A deterministic "nutri-score" card for a pull request: three risk factors, one
+A deterministic "nutri-score" card for a pull request: five risk factors, one
 A–E grade, one PNG you can drop in a PR description.
 
 ![example](example.png)
@@ -19,17 +19,19 @@ a link instead of a card, the image did not load.
 ## Usage
 
 ```sh
-./pr_score.py 2 3 1 --body body.md --title "acme/api#1284" -o badge
-# badge.svg + badge.png (1600x488 at 2x)
+./pr_score.py 2 3 1 0 1 --body body.md --title "acme/api#1284" -o badge
+# positional order: perf merge blast security size
+# badge.svg + badge.png
 ```
 
 A note is one short sentence (about 55 characters) that fits the card whole. The card
 never crops: a note that would not fit is an error that names the pixels and the
-characters that fit. `--body body.md` checks the pull request's three sections
-(`## Performance`, `## Merge Danger`, `## Blast Radius`, in that order, each filled), and
-requires `## Performance` to carry a benchmark table with at least one measured row —
-| Benchmark | Before | After | Delta | n |. If no benchmark was run, run one.
-The card's pointers are those headings (`See Merge Danger`).
+characters that fit. `--body body.md` checks the pull request's four claimed sections
+(`## Performance`, `## Merge Danger`, `## Blast Radius`, `## Security`, in that order,
+each filled), and requires `## Performance` to carry a benchmark table with at least one
+measured row — | Benchmark | Before | After | Delta | n |. If no benchmark was run, run
+one. `size` is computed from the diff, not claimed in the body. The card's pointers are
+those headings (`See Merge Danger`, `See Security`).
 
 ## Tests
 
@@ -39,29 +41,38 @@ python3 -m unittest discover -s tests
 
 Python 3, standard library only. `rsvg-convert` is optional and only needed for PNG.
 
-## The three factors
+## The five factors
 
-| Value | Performance | Merge danger | Blast radius |
-|------:|-------------|--------------|--------------|
-| 0 | no impact | two-way door | contained |
-| 1 | small | reversible | local |
-| 2 | moderate | guarded | module-wide |
-| 3 | large | risky | consumers |
-| 4 | severe | one-way door | system-wide |
+| Value | Performance | Merge danger | Blast radius | Security | Size (authored lines) |
+|------:|-------------|--------------|--------------|----------|-----------------------|
+| 0 | no impact | two-way door | contained | none | ≤ 100 |
+| 1 | small | reversible | local | low | ≤ 400 |
+| 2 | moderate | guarded | module-wide | medium | ≤ 1,000 |
+| 3 | large | risky | consumers | high | ≤ 2,500 |
+| 4 | severe | one-way door | system-wide | critical | > 2,500 |
 
-Each factor gets a synthetic one-liner plus a pointer into the PR:
+Performance, merge danger, blast radius and security each get a synthetic one-liner plus
+a pointer into the PR; size is a computed fact and points nowhere:
 
 ```
-Measurable regression on a warm path. See Section 4.2
+Measurable regression on a warm path. See Performance
+342 authored lines, 12 files.
 ```
 
-`--perf-note` / `--merge-note` / `--blast-note` replace the sentence, and
-`--section` or `--perf-section` / `--merge-section` / `--blast-section` set the
-reference. Long text is ellipsised; the `See Section` pointer is always kept.
+`--<factor>-note` replaces any sentence, and `--section` or
+`--<factor>-section` set the reference. Long text is ellipsised; the `See ...`
+pointer is always kept.
+
+`security` is the worse of two things: the worst severity the checks found (critical 4,
+high 3, medium 2, low 1, none 0, new findings only), and whether the two pre-open checks
+actually ran (both 0, one 2, neither 3 — skipping them is never a clean 0). The two checks
+are drawn on the Security row as `review ran / trivy no`, and the card takes them from
+`--security-review yes|no` and `--security-trivy yes|no`.
 
 ## Grade
 
-`score = 0.30·perf + 0.35·merge + 0.35·blast`, drawn as a letter only:
+`score = 0.20·perf + 0.25·merge + 0.25·blast + 0.25·security + 0.05·size`, drawn as a
+letter only:
 
 | Score | Grade |
 |-------|-------|
@@ -72,10 +83,12 @@ reference. Long text is ellipsised; the `See Section` pointer is always kept.
 | 3.00 – 4.00 | E |
 
 A factor at level 4 caps the grade at **D**: the grade cannot be better than D, whatever the
-average. Without the cap, a destructive migration with nothing else (`0 4 0`, score 1.40) would
-be a B. The score stays the weighted average; `--check` and `--json` name the factor that
-capped the grade (`capped by merge=4`, `"capped_by": ["merge"]`). With `--strict`, any factor
-at level 4 now exits 1.
+average. This is what makes a CRITICAL security finding or an oversized diff (`> 2,500`
+authored lines) a D even when everything else is clean — the 5% size weight alone could never
+do it. Without the cap, a destructive migration with nothing else (`merge=4`) would be a B.
+The score stays the weighted average; `--check` and `--json` name the factor that capped the
+grade (`capped by size=4`, `"capped_by": ["size"]`). With `--strict`, any factor at level 4
+exits 1.
 
 ## Options
 
@@ -83,8 +96,10 @@ at level 4 now exits 1.
 |------|---------|
 | `-o, --out PATH` | output path without extension |
 | `--section X` | PR section for all factors |
-| `--{perf,merge,blast}-section X` | per-factor section |
-| `--{perf,merge,blast}-note TEXT` | per-factor one-liner |
+| `--{perf,merge,blast,security,size}-section X` | per-factor section |
+| `--{perf,merge,blast,security,size}-note TEXT` | per-factor one-liner |
+| `--security-review yes\|no` | did the author run `/security-review` before opening the PR? Drawn on the Security row, floored into the level |
+| `--security-trivy yes\|no` | did the author run a Trivy scan before opening the PR? Drawn on the Security row, floored into the level |
 | `--rules N\|na` | optional Agent rules line, 0–4, or `na` when there is no session log; not part of the grade |
 | `--rules-note TEXT` | Agent rules one-liner |
 | `--rules-section X` | Agent rules pointer (default `Agent Rules`) |
@@ -149,13 +164,52 @@ that git cannot name (e.g. a change between functions).
 
 ```sh
 R=$(./blast_scan.py --base origin/main --json)
-./pr_score.py 1 2 "$(echo "$R" | jq .blast.level)" \
+./pr_score.py 1 2 "$(echo "$R" | jq .blast.level)" 0 0 \
   --blast-note "$(echo "$R" | jq -r .blast.note)" -o badge
 ```
 
+## Size from the diff
+
+`size_scan.py` counts **authored** lines (added + deleted) and suggests the `size` level.
+Generated, vendored, lock, snapshot, minified, binary and migration files are left out, so a
+dependency bump or a regenerated client is line-huge but authored-tiny and does not read as
+a large change. Level 4 (`> 2,500` authored lines) caps the grade at D: a diff that big cannot
+be merged without a full review.
+
+```sh
+./size_scan.py --base origin/main             # summary
+./size_scan.py --base origin/main --json      # machine-readable
+./size_scan.py --base origin/main --pr-score  # --size 3 --size-note '1,240 authored lines, 9 files.'
+```
+
+Thresholds are `≤100 / ≤400 / ≤1,000 / ≤2,500 / else`; edit `SIZE_LIMITS` to taste.
+
+## Security from Trivy and the review
+
+`security_scan.py` turns a Trivy report and a `/security-review` verdict into the `security`
+factor. The level is the worse of what the checks found and whether they ran.
+
+- **Findings** (new only, i.e. present in the PR but not the base branch): critical 4, high 3,
+  medium 2, low 1, none 0. Trivy findings are compared by `(VulnerabilityID, PkgName,
+  InstalledVersion)`, so an unchanged or already-known finding does not count.
+- **Process**: both checks ran 0, one ran 2, neither ran 3. A skipped check is never a clean 0.
+
+"Ran" is evidence, not a claim: a Trivy report file or a review verdict file counts; the bare
+`--trivy-ran` / `--review-ran` flags are the weaker fallback. The card prints the two states on
+the Security row (`review ran / trivy no`) via `--security-review` / `--security-trivy`.
+
+```sh
+# Trivy on the PR and on the base branch, plus the review verdict (JSON findings)
+./security_scan.py --trivy pr.json --base-trivy base.json --review verdict.json --pr-score
+#   --security 4 --security-note '1 critical dep (django); fix first.' \
+#   --security-review yes --security-trivy yes
+```
+
+The review verdict is `{"findings": [{"severity": "high|medium|low", "title": "..."}]}`.
+
 ## Agent rules from the session log
 
-An optional fourth line under the card answers "did the agent that wrote this change follow the
+An optional extra line under the card answers "did the agent that wrote this change follow the
 repository's instruction files?". It is drawn under a divider, marked "Not in the grade", and
 never changes the letter. `rules_scan.py` measures it in two parts.
 

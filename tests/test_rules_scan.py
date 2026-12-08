@@ -371,8 +371,8 @@ class PromptAndScore(Fixture):
         flags = shlex.split(r.stdout)
         self.assertEqual(flags[:2], ["--rules", "2"])
         with tempfile.TemporaryDirectory() as d:
-            card = subprocess.run([sys.executable, str(PR_SCORE), "1", "1", "1", *flags, "--no-png",
-                                   "--json", "-o", d + "/c"], capture_output=True, text=True)
+            card = subprocess.run([sys.executable, str(PR_SCORE), "1", "1", "1", "0", "0", *flags,
+                                   "--no-png", "--json", "-o", d + "/c"], capture_output=True, text=True)
             self.assertEqual(card.returncode, 0, card.stderr)
             self.assertEqual(json.loads(card.stdout)["rules"]["level"], 2)
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """pr_score.py - render a deterministic "PR score" card (nutri-score style).
 
-Single file, standard library only. 800x244 card (800x320 with the Agent rules line), light or
-dark, SVG + PNG.
+Single file, standard library only. 800 px wide; the height grows with the five factors and
+the optional Agent rules line, light or dark, SVG + PNG.
 
     ./pr_score.py --perf 2 --merge 3 --blast 1 --section 4.2 -o badge
     ./pr_score.py 2 3 1 --perf-section 4.2 --merge-section 5 --json
@@ -21,8 +21,8 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "2.2.0"
-SCHEMA = 4
+VERSION = "3.0.0"
+SCHEMA = 5
 MAX_LEVEL = 4
 
 # ------------------------------------------------------------------- palette
@@ -66,11 +66,19 @@ FACTORS = {
         "label": "Blast radius",
         "levels": ["Contained", "Local", "Module-wide", "Consumers", "System-wide"],
     },
+    "security": {
+        "label": "Security",
+        "levels": ["None", "Low", "Moderate", "High", "Critical"],
+    },
+    "size": {
+        "label": "Size",
+        "levels": ["Trivial", "Small", "Moderate", "Large", "Oversized"],
+    },
 }
-FACTOR_ORDER = ("perf", "merge", "blast")
+FACTOR_ORDER = ("perf", "merge", "blast", "security", "size")
 
 # risk weight of each factor in the total (must sum to 1.0)
-WEIGHTS = {"perf": 0.30, "merge": 0.35, "blast": 0.35}
+WEIGHTS = {"perf": 0.20, "merge": 0.25, "blast": 0.25, "security": 0.25, "size": 0.05}
 
 # synthetic one-liner shown under each meter, per level (overridable by flag)
 NOTES = {
@@ -94,6 +102,20 @@ NOTES = {
         "Shared module used across the codebase.",
         "Consumer-facing behaviour or contract.",
         "Core runtime, layout, or every consumer.",
+    ],
+    "security": [
+        "No new CVEs; security review clean.",
+        "New low-severity findings only.",
+        "New medium-severity risk; review it.",
+        "New high-severity finding; fix first.",
+        "Critical finding; do not merge unfixed.",
+    ],
+    "size": [
+        "Trivial diff; quick to review.",
+        "Small diff; a normal review.",
+        "Moderate diff; needs a careful read.",
+        "Large diff; hard to review in one pass.",
+        "Oversized; cannot merge without full review.",
     ],
 }
 
@@ -159,28 +181,41 @@ W, H = 800, 244
 BORDER, PAD = 1, 24
 
 
+ROW_H = 44                                  # one factor line, label to caption
+ROW_GAP = 6                                 # between factor lines
+SCALE_H = 20
+
+
 def geometry(with_rules: bool = False) -> dict:
     """All layout numbers, derived the same way the CSS box model does.
 
-    with_rules adds the Agent rules line under a divider; the rest of the card does not move.
+    The card height follows the number of factors: the grade tile sits in a fixed left
+    column, and one row per factor stacks on the right. with_rules adds the Agent rules
+    line under a divider; the rest of the card does not move.
     """
     x0 = BORDER + PAD                       # 25
     y0 = BORDER + PAD                       # 25
     header_h = 16
     gap = 20
     body_y = y0 + header_h + gap            # 61
-    body_h = H - BORDER - PAD - body_y      # 158
     left_w = 136
     col_gap = 28
     right_x = x0 + left_w + col_gap         # 189
     right_w = W - BORDER - PAD - right_x    # 586
 
-    dims_h = 3 * 44
-    dim_gap = (body_h - dims_h) / 2         # 13
+    rows = len(FACTOR_ORDER)
+    dims_h = rows * ROW_H + (rows - 1) * ROW_GAP
 
-    divider_y = body_y + body_h + 16        # 235
-    rules_y = divider_y + 16                # 251
-    card_h = rules_y + 44 + PAD + BORDER if with_rules else H   # 320 or 244
+    tile_h = 104
+    left_block_h = tile_h + 8 + SCALE_H + 8 + 14
+    body_h = max(dims_h, left_block_h)
+    left_y = body_y + max(0, (body_h - left_block_h) // 2)
+    scale_y = left_y + tile_h + 8
+    risk_labels_y = scale_y + SCALE_H + 8
+
+    divider_y = body_y + body_h + 16
+    rules_y = divider_y + 16
+    card_h = (rules_y + ROW_H + PAD + BORDER) if with_rules else (body_y + body_h + PAD + BORDER)
 
     return {
         "card_w": W,
@@ -196,15 +231,16 @@ def geometry(with_rules: bool = False) -> dict:
         "left_w": left_w,
         "right_x": right_x,
         "right_w": right_w,
-        "tile_h": 104,
+        "tile_h": tile_h,
         "tile_r": 12,
-        "scale_y": body_y + 104 + 8,        # 173
-        "scale_h": 20,
+        "left_y": left_y,
+        "scale_y": scale_y,
+        "scale_h": SCALE_H,
         "scale_gap": 3,
         "scale_cell_w": (left_w - 4 * 3) / 5,
-        "risk_labels_y": body_y + 104 + 8 + 20 + 8,   # 201
-        "dim_y": [body_y + i * (44 + dim_gap) for i in range(3)],
-        "dim_h": 44,
+        "risk_labels_y": risk_labels_y,
+        "dim_y": [body_y + i * (ROW_H + ROW_GAP) for i in range(rows)],
+        "dim_h": ROW_H,
         "row_h": 20,
         "label_w": 124,
         "meter_x": right_x + 124 + 16,      # 329
@@ -276,7 +312,9 @@ REQUIRED_SECTIONS = {
     "perf": "Performance",
     "merge": "Merge Danger",
     "blast": "Blast Radius",
+    "security": "Security",
 }
+# `size` is computed from the diff, not claimed in the body, so it has no required section.
 
 
 NAMED_SECTIONS = set(REQUIRED_SECTIONS.values()) | {RULES["section"]}
@@ -370,6 +408,21 @@ def parse_rules_level(value):
     return clamp_level(value)
 
 
+def security_checks(review, trivy):
+    """The two process checks as {review: bool, trivy: bool} plus the floor they impose.
+
+    Both ran -> 0, one ran -> 2, neither (or not given) -> 3: skipping the checks can never
+    yield a clean security grade. Returns None when neither flag was given.
+    """
+    if review is None and trivy is None:
+        return None
+    ran = {"review": review == "yes", "trivy": trivy == "yes"}
+    count = sum(ran.values())
+    floor = 0 if count == 2 else (3 if count == 0 else 2)
+    ran["floor"] = floor
+    return ran
+
+
 def rules_line(level, note=None, section=None) -> dict | None:
     """The Agent rules line as render_svg and the JSON need it, or None when not requested."""
     if level is None:
@@ -442,6 +495,7 @@ def render_svg(
     pr: str = "",
     theme: str = "light",
     rules: dict | None = None,
+    checks: dict | None = None,
 ) -> str:
     t = THEMES[theme]
     g = geometry(rules is not None)
@@ -459,6 +513,10 @@ def render_svg(
     if capped_by:
         desc += " Capped at %s: %s at level %d." % (
             letter, ", ".join(FACTORS[k]["label"].lower() for k in capped_by), CAP_LEVEL)
+    if checks is not None:
+        desc += " Security checks: review %s, trivy %s." % (
+            "ran" if checks["review"] else "not run",
+            "ran" if checks["trivy"] else "not run")
     if rules is not None:
         desc += " %s, not part of the grade: %s. %s" % (
             RULES["label"], rules["label"], build_caption(rules["note"], rules["section"]))
@@ -492,7 +550,7 @@ def render_svg(
         )
 
     # ---- grade tile
-    ty = g["body_y"]
+    ty = g["left_y"]
     add(
         '<rect x="%s" y="%s" width="%d" height="%d" rx="%d" fill="%s"/>'
         % (g["x0"], ty, g["left_w"], g["tile_h"], g["tile_r"], RAMP[gi])
@@ -533,8 +591,20 @@ def render_svg(
     # ---- factor rows
     for k, dy in zip(FACTOR_ORDER, g["dim_y"]):
         lv = levels[k]
-        _row(add, g, t, dy, FACTORS[k]["label"], lv, FACTORS[k]["levels"][lv],
-             notes[k], sections.get(k))
+        name_txt = FACTORS[k]["levels"][lv]
+        _row(add, g, t, dy, FACTORS[k]["label"], lv, name_txt, notes[k], sections.get(k))
+        # the two security process checks, drawn after the level name: review / trivy, ran or not
+        if k == "security" and checks is not None:
+            x = g["name_x"] + text_w(name_txt, 15) + 14
+            base = dy + 10 + 15 * 0.3635
+            for tag, ran in (("review", checks["review"]), ("trivy", checks["trivy"])):
+                txt = "%s %s" % (tag, "ran" if ran else "no")
+                add(
+                    '<text x="%.1f" y="%.2f" font-family="%s" font-size="11" '
+                    'font-weight="600" fill="%s">%s</text>'
+                    % (x, base, FONT_SANS, RAMP[0] if ran else RAMP[4], esc(txt))
+                )
+                x += text_w(txt, 11) + 12
 
     # ---- Agent rules line: under a divider, with "Not in the grade" where the scale sits
     if rules is not None:
@@ -573,25 +643,31 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "levels: 0 = lowest risk, 4 = highest risk\n"
-            "  perf   performance impact   0 none .. 4 severe\n"
-            "  merge  merge danger         0 two-way door .. 4 one-way door\n"
-            "  blast  blast radius         0 contained .. 4 system-wide\n\n"
+            "  perf      performance impact   0 none .. 4 severe\n"
+            "  merge     merge danger         0 two-way door .. 4 one-way door\n"
+            "  blast     blast radius         0 contained .. 4 system-wide\n"
+            "  security  security            0 none .. 4 critical (Trivy + security review)\n"
+            "  size      diff size           0 trivial .. 4 oversized (authored lines)\n\n"
             "notes: one short sentence that fits the card whole; a longer one is an error\n"
-            "sections: the pull request must carry ## Performance, ## Merge Danger and\n"
-            "  ## Blast Radius, in this order; each factor points at its section\n\n"
+            "sections: the pull request must carry ## Performance, ## Merge Danger,\n"
+            "  ## Blast Radius and ## Security, in this order; size is computed, not claimed\n\n"
             "examples:\n"
-            "  pr_score.py 2 3 1 -o out/pr-123\n"
-            "  pr_score.py 2 3 1 --body body.md --json\n"
+            "  pr_score.py 2 3 1 0 1 -o out/pr-123\n"
+            "  pr_score.py 2 3 1 0 1 --body body.md --json\n"
         ),
     )
     ap.add_argument("positional", nargs="*", type=int, metavar="LEVEL",
-                    help="perf merge blast (shorthand)")
+                    help="perf merge blast security size (shorthand)")
     for k in FACTOR_ORDER:
         ap.add_argument("--" + k, type=int, metavar="N", help="%s level 0-4" % k)
         ap.add_argument("--%s-section" % k, metavar="REF",
                         help="PR section for the %s one-liner" % k)
         ap.add_argument("--%s-note" % k, metavar="TEXT",
                         help="override the %s one-liner" % k)
+    ap.add_argument("--security-review", choices=["yes", "no"],
+                    help="did the author run /security-review before opening the PR? (shown on the Security row)")
+    ap.add_argument("--security-trivy", choices=["yes", "no"],
+                    help="did the author run a Trivy scan before opening the PR? (shown on the Security row)")
     ap.add_argument("--rules", metavar="N|na",
                     help="optional Agent rules line, 0-4 or na (no session log); not part of the grade")
     ap.add_argument("--rules-note", metavar="TEXT", help="override the Agent rules one-liner")
@@ -599,7 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="PR section for the Agent rules one-liner (default: Agent Rules)")
     ap.add_argument("--section", metavar="REF", help="PR section for every factor (default: the required section names)")
     ap.add_argument("--body", metavar="FILE",
-                    help="check a pull request body: ## Performance, ## Merge Danger and ## Blast Radius, in order, each filled")
+                    help="check a pull request body: ## Performance, ## Merge Danger, ## Blast Radius and ## Security, in order, each filled")
     ap.add_argument("--title", metavar="TEXT", help="top-right label, e.g. acme/api#123")
     ap.add_argument("-o", "--out", metavar="PATH", default="pr-score",
                     help="output path without extension (default: pr-score)")
@@ -717,8 +793,15 @@ def main(argv=None) -> int:
 
     levels = {k: getattr(args, k) for k in FACTOR_ORDER}
     notes = {k: getattr(args, "%s_note" % k) or NOTES[k][levels[k]] for k in FACTOR_ORDER}
-    sections = {k: getattr(args, "%s_section" % k) or args.section or REQUIRED_SECTIONS[k] for k in FACTOR_ORDER}
+    sections = {k: getattr(args, "%s_section" % k) or args.section or REQUIRED_SECTIONS.get(k, "")
+                for k in FACTOR_ORDER}
     rules = rules_line(args.rules, args.rules_note, args.rules_section)
+    checks = security_checks(args.security_review, args.security_trivy)
+    if checks is not None:
+        # skipping a pre-open security check cannot yield a clean security grade
+        levels["security"] = max(levels["security"], checks["floor"])
+        if not args.security_note:      # keep the default note in step with the floored level
+            notes["security"] = NOTES["security"][levels["security"]]
     pr = clean(args.title)
 
     try:
@@ -739,12 +822,15 @@ def main(argv=None) -> int:
         summary += "   capped by %s" % ", ".join("%s=%d" % (k, levels[k]) for k in capped_by)
     if rules is not None:
         summary += "   rules=%s" % ("na" if rules["level"] is None else rules["level"])
+    if checks is not None:
+        summary += "   checks=review:%s,trivy:%s" % (
+            "yes" if checks["review"] else "no", "yes" if checks["trivy"] else "no")
 
     if args.check:
         print(summary)
         return 1 if (args.strict and letter in "DE") else 0
 
-    svg = render_svg(levels, notes, sections, pr, args.theme, rules)
+    svg = render_svg(levels, notes, sections, pr, args.theme, rules, checks)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -804,6 +890,9 @@ def main(argv=None) -> int:
             "label": rules["label"],
             "section": clean(rules["section"]) or None,
             "note": build_caption(rules["note"], rules["section"]),
+        },
+        "security_checks": None if checks is None else {
+            "review_ran": checks["review"], "trivy_ran": checks["trivy"], "floor": checks["floor"],
         },
         "title": pr or None,
         "theme": args.theme,

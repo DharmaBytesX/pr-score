@@ -22,15 +22,24 @@ TABLE = """| Benchmark | Before | After | Delta | n |
 
 
 def run(*args, cwd=None):
-    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
-                          cwd=cwd or tempfile.mkdtemp())
+    # the suite predates the security/size factors: a bare "perf merge blast" gets "0 0"
+    # appended so legacy calls keep meaning the same thing.
+    a = list(args)
+    i = 0
+    while i < len(a) and str(a[i]).lstrip("-").isdigit():
+        i += 1
+    if i == 3:
+        a[3:3] = ["0", "0"]
+    return subprocess.run([sys.executable, str(SCRIPT), *map(str, a)], capture_output=True,
+                          text=True, cwd=cwd or tempfile.mkdtemp())
 
 
 def body(performance=None):
     return (
         "## Performance\n\n" + (TABLE if performance is None else performance) + "\n\n"
         "## Merge Danger\nlow\n\n"
-        "## Blast Radius\nmodule\n"
+        "## Blast Radius\nmodule\n\n"
+        "## Security\nno new CVEs; review + trivy clean\n"
     )
 
 
@@ -109,9 +118,17 @@ class TestScoring(unittest.TestCase):
                 pr_score.clamp_level(bad)
 
     def test_known_score(self):
-        self.assertEqual(pr_score.total_score({"perf": 2, "merge": 3, "blast": 1}), 2.0)
+        levels = {k: 0 for k in pr_score.FACTOR_ORDER}
+        levels.update(perf=2, merge=3, blast=1)          # .4 + .75 + .25
+        self.assertEqual(pr_score.total_score(levels), 1.4)
         self.assertEqual(pr_score.total_score({k: 0 for k in pr_score.FACTOR_ORDER}), 0.0)
         self.assertEqual(pr_score.total_score({k: 4 for k in pr_score.FACTOR_ORDER}), 4.0)
+
+    def test_security_and_size_are_factors(self):
+        self.assertIn("security", pr_score.FACTOR_ORDER)
+        self.assertIn("size", pr_score.FACTOR_ORDER)
+        self.assertAlmostEqual(pr_score.WEIGHTS["security"], 0.25)
+        self.assertLessEqual(pr_score.WEIGHTS["size"], 0.10)   # size is a light touch
 
     def test_extremes(self):
         self.assertEqual(pr_score.grade_for(0.0), ("A", 0))
@@ -148,16 +165,27 @@ class GradeCap(unittest.TestCase):
             self.assertLess(pr_score.total_score(levels), 2.25)        # the average alone: B
             self.assertEqual(pr_score.grade_of(levels), ("D", 3, [factor]))
 
+    def _l(self, **kw):
+        levels = {k: 0 for k in pr_score.FACTOR_ORDER}
+        levels.update(kw)
+        return levels
+
     def test_the_cap_never_improves_a_grade(self):
-        self.assertEqual(pr_score.grade_of({"perf": 4, "merge": 4, "blast": 0}), ("D", 3, []))
-        self.assertEqual(pr_score.grade_of({"perf": 4, "merge": 4, "blast": 4}), ("E", 4, []))
-        self.assertEqual(pr_score.grade_of({"perf": 3, "merge": 3, "blast": 2}), ("D", 3, []))
-        self.assertEqual(pr_score.grade_of({"perf": 0, "merge": 0, "blast": 3}), ("B", 1, []))
+        self.assertEqual(pr_score.grade_of(self._l(perf=4, merge=4)), ("D", 3, ["perf", "merge"]))
+        self.assertEqual(pr_score.grade_of(self._l(perf=4, merge=4, blast=4,
+                                                   security=4, size=4)), ("E", 4, []))
+        self.assertEqual(pr_score.grade_of(self._l(perf=3, merge=3, blast=2)), ("C", 2, []))
+        self.assertEqual(pr_score.grade_of(self._l(blast=3)), ("B", 1, []))
+
+    def test_a_huge_diff_or_critical_finding_is_a_d_cap(self):
+        # the two new factors inherit the level-4 cap: 10K lines or a CRITICAL finding -> D
+        self.assertEqual(pr_score.grade_of(self._l(size=4)), ("D", 3, ["size"]))
+        self.assertEqual(pr_score.grade_of(self._l(security=4)), ("D", 3, ["security"]))
 
     def test_cli_names_the_cap(self):
         r = run("0", "4", "0", "--check")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("D  1.40/4", r.stdout)
+        self.assertIn("D  1.00/4", r.stdout)
         self.assertIn("capped by merge=4", r.stdout)
         self.assertEqual(run("0", "4", "0", "--check", "--strict").returncode, 1)
 
@@ -165,7 +193,7 @@ class GradeCap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             r = run("4", "0", "0", "--json", "--no-png", "-o", f"{d}/c")
             data = json.loads(r.stdout)
-            self.assertEqual((data["grade"], data["score"], data["capped_by"]), ("D", 1.2, ["perf"]))
+            self.assertEqual((data["grade"], data["score"], data["capped_by"]), ("D", 0.8, ["perf"]))
             svg = Path(f"{d}/c.svg").read_text()
             self.assertIn("Capped at D: performance at level 4.", svg)
 
@@ -180,7 +208,7 @@ class AgentRulesLine(unittest.TestCase):
     def test_without_rules_the_card_is_unchanged(self):
         data, svg = self.card()
         self.assertIsNone(data["rules"])
-        self.assertIn('height="244"', svg)
+        self.assertIn('height="330"', svg)
         self.assertNotIn("Agent rules", svg)
 
     def test_a_scored_line_is_drawn_under_the_factors(self):
@@ -188,7 +216,7 @@ class AgentRulesLine(unittest.TestCase):
         self.assertEqual(data["rules"]["level"], 3)
         self.assertEqual(data["rules"]["label"], "Large gaps")
         self.assertEqual(data["rules"]["note"], "9 of 12 rule files read; all followed. See Agent Rules")
-        self.assertIn('height="320"', svg)
+        self.assertIn('height="406"', svg)
         for text in ("Agent rules", "Large gaps", "Not in the grade", "See Agent Rules"):
             self.assertIn(text, svg)
 
@@ -239,9 +267,13 @@ class NoteFits(unittest.TestCase):
 
     def test_validate_uses_the_pixels_not_a_character_count(self):
         # wide capitals run out of room before the same number of narrow letters would
+        wide = {k: "ok" for k in pr_score.FACTOR_ORDER}
+        wide["perf"] = "W" * 60
         with self.assertRaises(ValueError):
-            pr_score.validate_notes({"perf": "W" * 60, "merge": "ok", "blast": "ok"}, pr_score.REQUIRED_SECTIONS)
-        pr_score.validate_notes({"perf": "n" * 50, "merge": "ok", "blast": "ok"}, pr_score.REQUIRED_SECTIONS)
+            pr_score.validate_notes(wide, pr_score.REQUIRED_SECTIONS)
+        narrow = {k: "ok" for k in pr_score.FACTOR_ORDER}
+        narrow["perf"] = "n" * 50
+        pr_score.validate_notes(narrow, pr_score.REQUIRED_SECTIONS)
 
     def test_the_built_in_notes_fit(self):
         for level in range(5):
@@ -271,7 +303,8 @@ class BodySections(unittest.TestCase):
         self.assertIn("Merge Danger", str(e.exception))
 
     def test_the_wrong_order_is_an_error(self):
-        text = ("## Blast Radius\nmodule\n\n## Performance\n\n" + TABLE + "\n\n## Merge Danger\nlow\n")
+        text = ("## Blast Radius\nmodule\n\n## Performance\n\n" + TABLE + "\n\n"
+                "## Merge Danger\nlow\n\n## Security\nnone\n")
         with self.assertRaises(ValueError) as e:
             pr_score.check_body(self.write(text))
         self.assertIn("order", str(e.exception))
@@ -330,9 +363,9 @@ class Render(unittest.TestCase):
 
     def test_card_geometry_and_grade(self):
         svg = self.render("2", "3", "1")
-        self.assertIn('width="800" height="244"', svg)
-        self.assertIn("<title>PR score: C</title>", svg)
-        for label in ("Performance", "Merge danger", "Blast radius"):
+        self.assertIn('width="800" height="330"', svg)
+        self.assertIn("<title>PR score: B</title>", svg)
+        for label in ("Performance", "Merge danger", "Blast radius", "Security", "Size"):
             self.assertIn(label, svg)
 
     def test_every_level_and_theme_renders(self):
@@ -364,8 +397,8 @@ class Cli(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             data = json.loads(r.stdout)
             self.assertEqual(set(data["sections"]), set(pr_score.FACTOR_ORDER))
-            self.assertEqual(data["grade"], "C")
-            self.assertEqual(data["score"], 2.0)
+            self.assertEqual(data["grade"], "B")
+            self.assertEqual(data["score"], 1.4)
             self.assertEqual(data["factors"]["blast"]["level"], 1)
             self.assertEqual(data["factors"]["blast"]["section"], "Blast Radius")
             self.assertTrue(data["factors"]["perf"]["note"].startswith("Measurable"))
@@ -408,7 +441,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             r = run("1", "2", "3", "--check", "-o", f"{d}/c")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("C  2.05/4", r.stdout)
+            self.assertIn("B  1.45/4", r.stdout)
             self.assertEqual(list(Path(d).iterdir()), [])
 
     def test_strict_fails_on_d_or_e(self):
@@ -421,7 +454,7 @@ class Cli(unittest.TestCase):
         self.assertIn("between 0 and 4", r.stderr)
 
     def test_too_many_positional_levels(self):
-        self.assertEqual(run("1", "2", "3", "4", "--no-png").returncode, 2)
+        self.assertEqual(run("1", "2", "3", "4", "5", "6", "--no-png").returncode, 2)
 
     def test_empty_out_is_rejected(self):
         self.assertEqual(run("1", "2", "3", "--out", "  ").returncode, 2)
@@ -439,6 +472,48 @@ class Cli(unittest.TestCase):
             r = run("1", "1", "1", "--png", "-o", f"{d}/c")
             self.assertEqual(r.returncode, 1)
             self.assertIn("rsvg-convert", r.stderr)
+
+
+class SecurityChecks(unittest.TestCase):
+    def card(self, *args):
+        d = tempfile.mkdtemp()
+        r = run(*args, "--json", "--no-png", "-o", f"{d}/c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout), Path(f"{d}/c.svg").read_text()
+
+    def test_neither_check_ran_floors_security(self):
+        data, svg = self.card("0", "0", "0", "0", "0", "--security-review", "no", "--security-trivy", "no")
+        self.assertEqual(data["factors"]["security"]["level"], 3)
+        self.assertEqual(data["security_checks"],
+                         {"review_ran": False, "trivy_ran": False, "floor": 3})
+        self.assertIn("review no", svg)
+        self.assertIn("trivy no", svg)
+
+    def test_both_ran_keeps_a_clean_zero(self):
+        data, svg = self.card("0", "0", "0", "0", "0", "--security-review", "yes", "--security-trivy", "yes")
+        self.assertEqual(data["factors"]["security"]["level"], 0)
+        self.assertIn("review ran", svg)
+        self.assertIn("trivy ran", svg)
+
+    def test_one_check_ran_floors_to_two(self):
+        data, _ = self.card("0", "0", "0", "0", "0", "--security-review", "yes", "--security-trivy", "no")
+        self.assertEqual(data["factors"]["security"]["level"], 2)
+
+    def test_checks_never_lower_a_worse_finding(self):
+        data, _ = self.card("0", "0", "0", "4", "0", "--security-review", "yes", "--security-trivy", "yes")
+        self.assertEqual(data["factors"]["security"]["level"], 4)
+        self.assertEqual(data["grade"], "D")
+
+    def test_no_checks_flags_leaves_security_alone(self):
+        data, svg = self.card("0", "0", "0", "1", "0")
+        self.assertEqual(data["factors"]["security"]["level"], 1)
+        self.assertIsNone(data["security_checks"])
+        self.assertNotIn("review ran", svg)
+
+    def test_a_huge_diff_caps_the_grade_at_d(self):
+        data, _ = self.card("0", "0", "0", "0", "4")
+        self.assertEqual(data["grade"], "D")
+        self.assertEqual(data["capped_by"], ["size"])
 
 
 if __name__ == "__main__":

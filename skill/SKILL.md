@@ -1,6 +1,6 @@
 ---
 name: pr-score
-description: Score a pull request on performance impact, merge danger and blast radius, then render the A-E PR score badge for the PR description. Use when asked to rate, score or summarise a PR's risk, produce a PR risk badge, or judge how safe a change is to merge.
+description: Score a pull request on performance impact, merge danger, blast radius, security and size, then render the A-E PR score badge for the PR description. Use when asked to rate, score or summarise a PR's risk, produce a PR risk badge, or judge how safe a change is to merge.
 ---
 
 # PR score
@@ -8,10 +8,11 @@ description: Score a pull request on performance impact, merge danger and blast 
 Produce one image that answers "how risky is this PR?" — the way a nutri-score
 answers "how healthy is this food?" — and put it in the PR description.
 
-The card shows three factors (0–4 each), a one-line justification per factor with a
-pointer into the PR, and an overall **A–E** grade.
+The card shows five factors (0–4 each), a one-line justification per factor with a
+pointer into the PR, and an overall **A–E** grade. `security` and `size` are computed by
+scanners (`security_scan.py`, `size_scan.py`); the rest are judged from the diff.
 
-## 1. Score the three factors
+## 1. Score the factors
 
 Every level must be justifiable from the diff, the PR body, or a benchmark. Never
 pick a level because it "feels" right.
@@ -65,6 +66,43 @@ python3 "$BLAST" --base origin/main            # table
 python3 "$BLAST" --base origin/main --pr-score # --blast N --blast-note '...'
 ```
 
+### `security` — worst of findings and whether the checks ran
+
+| Level | Pick it when |
+|------:|--------------|
+| 0 | Both checks ran and neither found anything new |
+| 1 | A new low-severity finding, or only one check ran clean |
+| 2 | A new medium finding (review Medium, Trivy MEDIUM) |
+| 3 | A new high finding, or **neither check ran** (unverified, never a clean 0) |
+| 4 | A new critical finding (Trivy CRITICAL, review High as P1) |
+
+Do not score security by hand when `security_scan.py` can: it compares Trivy findings
+against the base branch (only new ones count) and reads the `/security-review` verdict.
+The level is `max(findings, process)`, where process is 0 if both checks ran, 2 if one
+did, 3 if neither did. Pass the two states to the card so it draws them:
+
+```sh
+SEC=./security_scan.py; [ -f "$SEC" ] || SEC=scripts/security_scan.py
+python3 "$SEC" --trivy pr.json --base-trivy base.json --review verdict.json --pr-score
+#   --security 4 --security-note '...' --security-review yes --security-trivy yes
+```
+
+"Ran" is evidence: a Trivy report file or a review verdict counts; a bare yes is the weak
+fallback. Never claim a check ran when it did not — the card prints it as `review ran /
+trivy no` next to the Security row.
+
+### `size` — authored lines, not raw diff lines
+
+Count authored (added + deleted) lines; generated, vendored, lock, snapshot, minified,
+binary and migration files do not count. Levels: ≤100, ≤400, ≤1,000, ≤2,500, else
+(0..4). Level 4 is oversized and caps the grade at **D**: a diff that large cannot be
+merged without a full review. Let the scanner compute it:
+
+```sh
+SIZE=./size_scan.py; [ -f "$SIZE" ] || SIZE=scripts/size_scan.py
+python3 "$SIZE" --base origin/main --pr-score   # --size N --size-note '...'
+```
+
 ## 2. Write the one-liners
 
 Under each meter sits one short sentence, then `See Performance`, `See Merge Danger` or
@@ -101,6 +139,9 @@ in this order, each with the evidence a reviewer would check:
 | perf | `## Performance` | **a benchmark table**: measured figures, before and after, with the delta in percent |
 | merge | `## Merge Danger` | how the change is undone, and what that costs |
 | blast | `## Blast Radius` | who and what breaks if it is wrong |
+| security | `## Security` | the Trivy result and the review verdict, and whether both checks ran |
+
+`size` is computed from the diff and has no section.
 
 Every Performance section carries a benchmark table — never prose alone:
 
@@ -158,15 +199,16 @@ when installed as a skill.
 ```sh
 PR_SCORE=./pr_score.py; [ -f "$PR_SCORE" ] || PR_SCORE=scripts/pr_score.py
 
-python3 "$PR_SCORE" 2 3 1 \
+python3 "$PR_SCORE" 2 3 1 0 1 \
   --perf-note  "p95 +12.4% on GET /search (n=3)." \
   --merge-note "Revert 2 commits; no migration." \
   --blast-note "Shared HTTP layer; 4 call sites." \
+  --security-review yes --security-trivy yes \
   --body body.md --title "acme/api#1284" \
   -o .github/badges/pr-1284
 ```
 
-- Positional order is `perf merge blast`.
+- Positional order is `perf merge blast security size`.
 - `--section` applies to all three; `--{perf,merge,blast}-section` override one.
 - Add `--json` to read back `{grade, score, factors...}`; `--check --strict` makes
   the command exit 1 on grade D or E (usable as a CI gate).
@@ -229,8 +271,10 @@ Shared HTTP layer; 4 call sites, all covered by tests.
 - A note that does not fit is an error to fix, not a card to crop; the three sections
   are mandatory, named exactly and in order.
 - The grade is a summary, not a target: don't tune levels to reach a letter.
-- Grade weights are fixed: `0.30·perf + 0.35·merge + 0.35·blast` over 0–4, bands
-  A < 0.75, B < 1.50, C < 2.25, D < 3.00, else E. A factor at level 4 caps the grade at D.
+- Grade weights are fixed: `0.20·perf + 0.25·merge + 0.25·blast + 0.25·security +
+  0.05·size` over 0–4, bands A < 0.75, B < 1.50, C < 2.25, D < 3.00, else E. Any factor at
+  level 4 caps the grade at D — this is what makes a CRITICAL finding or an oversized diff a
+  D regardless of the average.
 - The Agent rules line is never part of the grade. Never score it yourself, never write the
   verdict yourself, and never edit the checker's answer: a fresh agent that did not write the
   change answers the prompt.
