@@ -4,10 +4,10 @@
 Single file, standard library only. 800 px wide; the height grows with the five factors and
 the optional Agent rules line, light or dark, SVG + PNG.
 
-    ./pr_score.py --perf 2 --merge 3 --blast 1 --section 4.2 -o badge
-    ./pr_score.py 2 3 1 --perf-section 4.2 --merge-section 5 --json
+    ./pr_score.py --perf 2 --merge 3 --blast 1 --security 0 --size 1 --section 4.2
+    ./pr_score.py 2 3 1 0 1 --perf-section 4.2 --merge-section 5 --json
 
-Same input -> byte-identical output: no timestamps, no random ids, no network.
+Same input -> byte-identical card: no timestamps, no random ids, no network.
 """
 
 from __future__ import annotations
@@ -18,10 +18,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 SCHEMA = 5
 MAX_LEVEL = 4
 
@@ -652,7 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
             "sections: the pull request must carry ## Performance, ## Merge Danger,\n"
             "  ## Blast Radius and ## Security, in this order; size is computed, not claimed\n\n"
             "examples:\n"
-            "  pr_score.py 2 3 1 0 1 -o out/pr-123\n"
+            "  pr_score.py 2 3 1 0 1 -o /tmp/pr-123\n"
             "  pr_score.py 2 3 1 0 1 --body body.md --json\n"
         ),
     )
@@ -677,8 +678,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--body", metavar="FILE",
                     help="check a pull request body: ## Performance, ## Merge Danger, ## Blast Radius and ## Security, in order, each filled")
     ap.add_argument("--title", metavar="TEXT", help="top-right label, e.g. acme/api#123")
-    ap.add_argument("-o", "--out", metavar="PATH", default="pr-score",
-                    help="output path without extension (default: pr-score)")
+    ap.add_argument("-o", "--out", metavar="PATH",
+                    help="output path without extension, outside any git repository "
+                         "(default: pr-score in a new temporary directory)")
     ap.add_argument("--theme", choices=sorted(THEMES), default="light",
                     help="card theme (default: light)")
     ap.add_argument("--width", type=_positive_int, default=2, metavar="N",
@@ -719,9 +721,15 @@ def parse_args(argv):
         ap.error("--rules-note and --rules-section need --rules")
     if args.rules == "na" and args.rules_section:
         ap.error("--rules-section has no effect with --rules na: a line that is not scored points nowhere")
-    if not str(args.out).strip():
+    if args.out is not None and not args.out.strip():
         ap.error("--out must not be empty")
     return args
+
+
+def in_git_repository(directory: Path) -> bool:
+    directory = directory.resolve()
+    # .git is a directory in a clone and a file in a linked worktree
+    return any((d / ".git").exists() for d in (directory, *directory.parents))
 
 
 def has_table(body: str) -> bool:
@@ -830,9 +838,14 @@ def main(argv=None) -> int:
         print(summary)
         return 1 if (args.strict and letter in "DE") else 0
 
+    out = Path(args.out or Path(tempfile.mkdtemp(prefix="pr-score-")) / "pr-score")
+    if in_git_repository(out.parent):
+        print("error: %s is inside a git repository; write the card outside it and attach it "
+              "to the pull request with gh pr edit --attach" % out, file=sys.stderr)
+        return 2
+
     svg = render_svg(levels, notes, sections, pr, args.theme, rules, checks)
 
-    out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     svg_path = out.with_suffix(".svg")
     svg_path.write_text(svg, encoding="utf-8")

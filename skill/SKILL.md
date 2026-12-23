@@ -198,6 +198,7 @@ when installed as a skill.
 
 ```sh
 PR_SCORE=./pr_score.py; [ -f "$PR_SCORE" ] || PR_SCORE=scripts/pr_score.py
+CARD_DIR=$(mktemp -d)   # the generator refuses a path inside a git repository
 
 python3 "$PR_SCORE" 2 3 1 0 1 \
   --perf-note  "p95 +12.4% on GET /search (n=3)." \
@@ -205,44 +206,38 @@ python3 "$PR_SCORE" 2 3 1 0 1 \
   --blast-note "Shared HTTP layer; 4 call sites." \
   --security-review yes --security-trivy yes \
   --body body.md --title "acme/api#1284" \
-  -o .github/badges/pr-1284
+  -o "$CARD_DIR/pr-1284"
 ```
 
 - Positional order is `perf merge blast security size`.
 - `--section` applies to all three; `--{perf,merge,blast}-section` override one.
 - Add `--json` to read back `{grade, score, factors...}`; `--check --strict` makes
   the command exit 1 on grade D or E (usable as a CI gate).
-- `--theme dark` for dark-mode docs. Output is deterministic: same input, same bytes.
+- `--theme dark` for dark-mode docs. The card is deterministic: same input, same bytes.
 
 ## 6. Put it in the PR description
 
-Commit the PNG **and** the SVG. Embed the **PNG**: GitHub draws an SVG with its own
-fonts, and `raw.githubusercontent.com` does not serve a private repository's files to
-a reader without a session, so a `raw.githubusercontent.com` URL in a private
-repository is a broken image (it shows as the underlined words "PR score"). Append
-the block to the existing body instead of replacing it.
+Upload the card as an attachment of the pull request. Never commit it: a merged card
+stays in the repository's history for good, and nothing in the repository uses it.
 
-Public repository:
-
-````md
-![PR score](https://raw.githubusercontent.com/acme/api/<commit>/.github/badges/pr-1284.png)
-````
-
-Private repository — github.com is same-origin, so the reader's browser session
-authenticates it (raw.githubusercontent.com does not):
-
-````md
-![PR score](https://github.com/acme/api/raw/<commit>/.github/badges/pr-1284.png)
-````
-
-Use the commit, not the branch, so the picture stays after the branch is gone; add
-`?v=<sha>` when the card is regenerated on the same URL.
+`gh pr edit --attach` (gh 2.99.0 or later, write access to the repository) keeps the
+body and appends the card to it. `CARD_DIR` is the directory of step 5; in a new shell,
+set it again from the path printed after `wrote`.
 
 ```sh
-gh pr view "$PR" --json body -q .body > body.md
-printf '\n\n![PR score](%s)\n' "$URL" >> body.md
-gh pr edit "$PR" --body-file body.md
+gh pr edit "$PR" --attach "$CARD_DIR/pr-1284.png#PR score"
 ```
+
+When the card is regenerated, remove the old one in the same edit:
+
+```sh
+gh pr view "$PR" --json body -q .body > "$CARD_DIR/old.md" &&
+  grep -v '^!\[PR score\](' "$CARD_DIR/old.md" > "$CARD_DIR/new.md" &&
+  gh pr edit "$PR" --body-file "$CARD_DIR/new.md" --attach "$CARD_DIR/pr-1284.png#PR score"
+```
+
+Attach the **PNG**: GitHub draws an SVG with its own fonts. Without `rsvg-convert`
+only the SVG is written; install it (`brew install librsvg`) or attach the SVG.
 
 Then open the pull request: a rendered card is a picture; the words "PR score" as a
 link mean the image did not load.
