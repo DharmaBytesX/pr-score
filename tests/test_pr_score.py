@@ -437,6 +437,24 @@ class Cli(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue(Path(f"{d}/a/b/card.svg").is_file())
 
+    def test_a_card_inside_a_git_repository_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            for out in ("card", ".github/badges/pr-7", f"{d}/card"):
+                with self.subTest(out=out):
+                    r = run("1", "1", "1", "--no-png", "-o", out, cwd=d)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn("gh pr edit --attach", r.stderr)
+            self.assertEqual([p.name for p in Path(d).iterdir()], [".git"])
+
+    def test_the_default_output_is_outside_the_repository(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            r = run("1", "1", "1", "--no-png", "--json", cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(Path(json.loads(r.stdout)["files"][0]).is_file())
+            self.assertEqual([p.name for p in Path(d).iterdir()], [".git"])
+
     def test_check_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             r = run("1", "2", "3", "--check", "-o", f"{d}/c")

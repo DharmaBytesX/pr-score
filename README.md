@@ -7,21 +7,18 @@ A–E grade, one PNG you can drop in a PR description.
 
 ## In the PR body
 
-Commit both files and embed the **PNG** (GitHub draws an SVG with its own fonts):
+Attach the **PNG** to the pull request (GitHub draws an SVG with its own fonts). Do not
+commit the card: once merged, it stays in the repository's history.
+See [In a PR description](#in-a-pr-description).
 
-- public repository: `![PR score](https://raw.githubusercontent.com/<owner>/<repo>/<commit>/.github/badges/pr-<n>.png)`
-- private repository: `![PR score](https://github.com/<owner>/<repo>/raw/<commit>/.github/badges/pr-<n>.png)` —
-  the reader's browser session authenticates it; a `raw.githubusercontent.com` URL is a broken image there.
-
-Use the commit, so the picture survives the branch. If the words "PR score" appear as
-a link instead of a card, the image did not load.
+If the words "PR score" appear as a link instead of a card, the image did not load.
 
 ## Usage
 
 ```sh
-./pr_score.py 2 3 1 0 1 --body body.md --title "acme/api#1284" -o badge
+./pr_score.py 2 3 1 0 1 --body body.md --title "acme/api#1284"
 # positional order: perf merge blast security size
-# badge.svg + badge.png
+# writes pr-score.svg + pr-score.png in a new temporary directory and prints their paths
 ```
 
 A note is one short sentence (about 55 characters) that fits the card whole. The card
@@ -94,7 +91,7 @@ exits 1.
 
 | Flag | Meaning |
 |------|---------|
-| `-o, --out PATH` | output path without extension |
+| `-o, --out PATH` | output path without extension (default: a new temporary directory); a path inside a git repository is refused |
 | `--section X` | PR section for all factors |
 | `--{perf,merge,blast,security,size}-section X` | per-factor section |
 | `--{perf,merge,blast,security,size}-note TEXT` | per-factor one-liner |
@@ -116,15 +113,14 @@ Same input always produces byte-identical output — safe to regenerate in CI.
 ## In a PR description
 
 ```sh
-./pr_score.py 2 3 1 --section 4.2 --title "$REPO#$PR" -o .github/badges/pr-$PR
+CARD_DIR=$(mktemp -d)
+./pr_score.py 2 3 1 --section 4.2 --title "$REPO#$PR" -o "$CARD_DIR/pr-$PR"
+gh pr edit "$PR" --attach "$CARD_DIR/pr-$PR.png#PR score"
 ```
 
-```md
-![PR score](https://raw.githubusercontent.com/acme/api/main/.github/badges/pr-1284.svg)
-```
-
-SVG stays sharp at any size but is drawn with the viewer's fonts (GitHub does not
-load Inter). Commit the PNG when an exact match matters.
+`gh` (tested with 2.100.0) uploads the card and appends it to the
+description. It needs write access and a personal token: it refuses the `GITHUB_TOKEN`
+of a workflow. The PNG needs `rsvg-convert`; without it, attach the SVG.
 
 ## Blast radius from the diff
 
@@ -165,7 +161,7 @@ that git cannot name (e.g. a change between functions).
 ```sh
 R=$(./blast_scan.py --base origin/main --json)
 ./pr_score.py 1 2 "$(echo "$R" | jq .blast.level)" 0 0 \
-  --blast-note "$(echo "$R" | jq -r .blast.note)" -o badge
+  --blast-note "$(echo "$R" | jq -r .blast.note)"
 ```
 
 ## Size from the diff
