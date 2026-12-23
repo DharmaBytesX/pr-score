@@ -213,24 +213,27 @@ python3 "$PR_SCORE" 2 3 1 0 1 \
 - `--section` applies to all three; `--{perf,merge,blast}-section` override one.
 - Add `--json` to read back `{grade, score, factors...}`; `--check --strict` makes
   the command exit 1 on grade D or E (usable as a CI gate).
-- `--theme dark` for dark-mode docs. Output is deterministic: same input, same bytes.
+- `--theme dark` for dark-mode docs. The card is deterministic: same input, same bytes.
 
 ## 6. Put it in the PR description
 
 Upload the card as an attachment of the pull request. Never commit it: a merged card
 stays in the repository's history for good, and nothing in the repository uses it.
 
-`gh pr edit --attach` (tested with gh 2.100.0; needs write access to the repository)
-uploads the file and replaces its path in the body with the uploaded URL. Append the
-block to the existing body instead of replacing it; when the card is regenerated,
-replace the old `![PR score](...)` line. `CARD_DIR` is the directory of step 5; in a new
-shell, set it again from the path printed after `wrote`:
+`gh pr edit --attach` (gh 2.99.0 or later, write access to the repository) keeps the
+body and appends the card to it. `CARD_DIR` is the directory of step 5; in a new shell,
+set it again from the path printed after `wrote`.
 
 ```sh
-CARD="$CARD_DIR/pr-1284.png"
-gh pr view "$PR" --json body -q .body > "$CARD_DIR/body.md"
-printf '\n\n![PR score](%s)\n' "$CARD" >> "$CARD_DIR/body.md"
-gh pr edit "$PR" --body-file "$CARD_DIR/body.md" --attach "$CARD"
+gh pr edit "$PR" --attach "$CARD_DIR/pr-1284.png#PR score"
+```
+
+When the card is regenerated, remove the old one in the same edit:
+
+```sh
+gh pr view "$PR" --json body -q .body > "$CARD_DIR/old.md" &&
+  grep -v '^!\[PR score\](' "$CARD_DIR/old.md" > "$CARD_DIR/new.md" &&
+  gh pr edit "$PR" --body-file "$CARD_DIR/new.md" --attach "$CARD_DIR/pr-1284.png#PR score"
 ```
 
 Attach the **PNG**: GitHub draws an SVG with its own fonts. Without `rsvg-convert`

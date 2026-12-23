@@ -5,11 +5,13 @@ sections with the benchmark table in Performance.
     python3 -m unittest discover -s tests
 """
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "pr_score.py"
@@ -32,6 +34,11 @@ def run(*args, cwd=None):
         a[3:3] = ["0", "0"]
     return subprocess.run([sys.executable, str(SCRIPT), *map(str, a)], capture_output=True,
                           text=True, cwd=cwd or tempfile.mkdtemp())
+
+
+def git_init(path):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q", str(path)], check=True, env=env)
 
 
 def body(performance=None):
@@ -439,21 +446,31 @@ class Cli(unittest.TestCase):
 
     def test_a_card_inside_a_git_repository_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["git", "init", "-q", d], check=True)
-            for out in ("card", ".github/badges/pr-7", f"{d}/card"):
-                with self.subTest(out=out):
-                    r = run("1", "1", "1", "--no-png", "-o", out, cwd=d)
-                    self.assertEqual(r.returncode, 2)
-                    self.assertIn("gh pr edit --attach", r.stderr)
-            self.assertEqual([p.name for p in Path(d).iterdir()], [".git"])
+            clone, worktree = Path(d, "clone"), Path(d, "worktree")
+            git_init(clone)
+            worktree.mkdir()
+            (worktree / ".git").write_text("gitdir: ../clone/.git/worktrees/worktree\n")
+            for repo in (clone, worktree):
+                for out in ("card", ".github/badges/pr-7", repo / "card"):
+                    with self.subTest(repo=repo.name, out=out):
+                        r = run("1", "1", "1", "--no-png", "-o", out, cwd=repo)
+                        self.assertEqual(r.returncode, 2)
+                        self.assertIn("gh pr edit --attach", r.stderr)
+                self.assertEqual([p.name for p in repo.iterdir()], [".git"])
 
     def test_the_default_output_is_outside_the_repository(self):
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["git", "init", "-q", d], check=True)
-            r = run("1", "1", "1", "--no-png", "--json", cwd=d)
+            repo, tmp = Path(d, "repo"), Path(d, "tmp")
+            git_init(repo)
+            tmp.mkdir()
+            # git sets GIT_DIR in the hooks of a linked worktree
+            with mock.patch.dict(os.environ, {"TMPDIR": str(tmp), "GIT_DIR": str(repo / ".git")}):
+                r = run("1", "1", "1", "--no-png", "--json", cwd=repo)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertTrue(Path(json.loads(r.stdout)["files"][0]).is_file())
-            self.assertEqual([p.name for p in Path(d).iterdir()], [".git"])
+            card = Path(json.loads(r.stdout)["files"][0])
+            self.assertTrue(card.is_file())
+            self.assertIn(tmp, card.parents)
+            self.assertEqual([p.name for p in repo.iterdir()], [".git"])
 
     def test_check_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:

@@ -108,19 +108,19 @@ exits 1.
 | `--width N` | PNG pixel ratio (default 2) |
 | `--no-png` / `--png` | skip PNG / require PNG |
 
-Same input always produces byte-identical output — safe to regenerate in CI.
+Same input always produces a byte-identical card — safe to regenerate in CI.
 
 ## In a PR description
 
 ```sh
 CARD_DIR=$(mktemp -d)
-./pr_score.py 2 3 1 --section 4.2 --title "$REPO#$PR" -o "$CARD_DIR/pr-$PR"
+./pr_score.py 2 3 1 0 1 --section 4.2 --title "$REPO#$PR" -o "$CARD_DIR/pr-$PR"
 gh pr edit "$PR" --attach "$CARD_DIR/pr-$PR.png#PR score"
 ```
 
-`gh` (tested with 2.100.0) uploads the card and appends it to the
-description. It needs write access and a personal token: it refuses the `GITHUB_TOKEN`
-of a workflow. The PNG needs `rsvg-convert`; without it, attach the SVG.
+`gh` 2.99.0 or later uploads the card and appends it to the description. It needs write
+access and a personal token: it refuses the `GITHUB_TOKEN` of a workflow. The PNG needs
+`rsvg-convert`; without it, attach the SVG.
 
 ## Blast radius from the diff
 

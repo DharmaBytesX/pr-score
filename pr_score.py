@@ -4,10 +4,10 @@
 Single file, standard library only. 800 px wide; the height grows with the five factors and
 the optional Agent rules line, light or dark, SVG + PNG.
 
-    ./pr_score.py --perf 2 --merge 3 --blast 1 --section 4.2
-    ./pr_score.py 2 3 1 --perf-section 4.2 --merge-section 5 --json
+    ./pr_score.py --perf 2 --merge 3 --blast 1 --security 0 --size 1 --section 4.2
+    ./pr_score.py 2 3 1 0 1 --perf-section 4.2 --merge-section 5 --json
 
-Same input -> byte-identical output: no timestamps, no random ids, no network.
+Same input -> byte-identical card: no timestamps, no random ids, no network.
 """
 
 from __future__ import annotations
@@ -726,16 +726,10 @@ def parse_args(argv):
     return args
 
 
-def in_git_work_tree(directory: Path) -> bool:
-    """Whether a file written in this directory, which may not exist yet, lands in a git repository."""
-    git = shutil.which("git")
-    if git is None:
-        return False
-    while not directory.exists():
-        directory = directory.parent
-    r = subprocess.run([git, "-C", str(directory), "rev-parse", "--is-inside-work-tree"],
-                       capture_output=True, text=True)
-    return r.stdout.strip() == "true"
+def in_git_repository(directory: Path) -> bool:
+    directory = directory.resolve()
+    # .git is a directory in a clone and a file in a linked worktree
+    return any((d / ".git").exists() for d in (directory, *directory.parents))
 
 
 def has_table(body: str) -> bool:
@@ -845,7 +839,7 @@ def main(argv=None) -> int:
         return 1 if (args.strict and letter in "DE") else 0
 
     out = Path(args.out or Path(tempfile.mkdtemp(prefix="pr-score-")) / "pr-score")
-    if in_git_work_tree(out.parent):
+    if in_git_repository(out.parent):
         print("error: %s is inside a git repository; write the card outside it and attach it "
               "to the pull request with gh pr edit --attach" % out, file=sys.stderr)
         return 2
